@@ -1,0 +1,1285 @@
+// Package world is the authoritative hub (R2.2): event streams, routing,
+// wake-up dispatch, world-state writes and access control. It is passive
+// in deciding what agents should do (R1.1) but authoritative in enforcing
+// world rules (R2.7, R3.7). The world module is the single serialized
+// writer per stream (R3.4, R3.11); all commits and world-state mutations
+// serialize on one mutex inside this module.
+//
+// Dependency rule (R2.2): world -> queue, storage, types. Nothing imports
+// upward: world never imports agents.
+package world
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"corridor/queue"
+	"corridor/storage"
+	"corridor/types"
+)
+
+// Conflict policies for world-state writes (R3.11).
+const (
+	PolicyLWW    = "lww"    // last-writer-wins; conflict recorded as an event
+	PolicyReject = "reject" // conflicting write is rejected
+)
+
+// ErrStateConflict is returned when the per-key conflict policy is
+// "reject" and the key changed after the decision's trigger batch.
+var ErrStateConflict = errors.New("world: state conflict")
+
+// SessionConfig is the durable session configuration
+// (corridor-data/<session>/session.json). Subscriptions (R3.9) are
+// reconstructed from it on restart.
+type SessionConfig struct {
+	SessionID      string                         `json:"session_id"`
+	Topic          string                         `json:"topic"`
+	CreatedAt      time.Time                      `json:"created_at"`
+	Agents         []string                       `json:"agents"`
+	SessionState   types.SessionState             `json:"session_state"`
+	ConflictPolicy string                         `json:"conflict_policy"` // "lww" (default) | "reject"
+	PrivateChannel bool                           `json:"private_channel"`
+	Budgets        types.Budgets                  `json:"budgets"`
+	Subscriptions  map[string][]string            `json:"subscriptions"` // agent -> keys; missing/"*" = all
+	ModelSettings  map[string]types.ModelSettings `json:"model_settings"`
+	PromptVersion  string                         `json:"prompt_version"`
+}
+
+// BootstrapOptions describes a session to create or resume.
+type BootstrapOptions struct {
+	DataDir        string
+	SessionID      string // empty -> generate from Topic
+	Topic          string
+	Agents         []string
+	ConflictPolicy string
+	PrivateChannel bool
+	Budgets        types.Budgets
+	Subscriptions  map[string][]string
+	ModelSettings  map[string]types.ModelSettings
+	PromptVersion  string
+}
+
+// BootstrapSession creates or resumes a session: it opens the filesystem
+// store rooted at DataDir (R3.2), loads or writes session.json, rebuilds
+// stream counters and indexes from durable events (R3.12 startup
+// reconciliation), and returns the hub. The bool reports whether a new
+// session was created (vs. resumed).
+func BootstrapSession(ctx context.Context, opts BootstrapOptions, q queue.Queue) (*Hub, bool, error) {
+	if opts.DataDir == "" {
+		return nil, false, errors.New("world: empty data dir")
+	}
+	if opts.SessionID == "" {
+		opts.SessionID = types.NewSessionID(opts.Topic)
+	}
+	store, err := storage.NewFSStore(opts.DataDir)
+	if err != nil {
+		return nil, false, err
+	}
+	records, err := storage.NewFSRecords(opts.DataDir, opts.SessionID)
+	if err != nil {
+		return nil, false, err
+	}
+	has, err := records.HasSessionConfig(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if has {
+		data, err := records.ReadSessionConfig(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+		var cfg SessionConfig
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return nil, false, fmt.Errorf("world: session config corrupt: %w", err)
+		}
+		if cfg.SessionID == "" {
+			cfg.SessionID = opts.SessionID
+		}
+		hub, err := newHub(ctx, cfg, opts.DataDir, store, records, q)
+		if err != nil {
+			return nil, false, err
+		}
+		return hub, false, nil
+	}
+	if len(opts.Agents) == 0 {
+		return nil, false, errors.New("world: new session requires agents")
+	}
+	cfg := SessionConfig{
+		SessionID:      opts.SessionID,
+		Topic:          opts.Topic,
+		CreatedAt:      time.Now().UTC(),
+		Agents:         opts.Agents,
+		SessionState:   types.SessionRunning,
+		ConflictPolicy: opts.ConflictPolicy,
+		PrivateChannel: opts.PrivateChannel,
+		Budgets:        opts.Budgets,
+		Subscriptions:  opts.Subscriptions,
+		ModelSettings:  opts.ModelSettings,
+		PromptVersion:  opts.PromptVersion,
+	}
+	if cfg.ConflictPolicy == "" {
+		cfg.ConflictPolicy = PolicyLWW
+	}
+	data, err := json.MarshalIndent(&cfg, "", "  ")
+	if err != nil {
+		return nil, false, err
+	}
+	if err := records.WriteSessionConfig(ctx, data); err != nil {
+		return nil, false, err
+	}
+	hub, err := newHub(ctx, cfg, opts.DataDir, store, records, q)
+	if err != nil {
+		return nil, false, err
+	}
+	return hub, true, nil
+}
+
+type stateEntry struct {
+	Value     json.RawMessage
+	Seq       int64
+	CommitSeq int64 // global commit order across streams (R3.11 conflict detection)
+	Writer    string
+	UpdatedAt time.Time
+}
+
+// PrivateIndexEntry is one observer-view entry of a private message
+// (R3.8). It is NEVER included in any agent's prompt (anti-leak rule).
+type PrivateIndexEntry struct {
+	EventID   string    `json:"event_id"`
+	Seq       int64     `json:"seq"`
+	From      string    `json:"from"`
+	To        string    `json:"to"`
+	Text      string    `json:"text"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Hub is the authoritative world hub.
+type Hub struct {
+	cfg     SessionConfig
+	store   storage.Store
+	records storage.Records
+	q       queue.Queue
+	dataDir string
+
+	mu            sync.Mutex // single serialized writer/mutator (R3.4, R3.11)
+	streamSeq     map[types.StreamID]int64
+	eventSeq      map[string]int64 // event_id -> seq (R3.10 identity dedup, conflict base)
+	eventCommit   map[string]int64 // event_id -> global commit order (cross-stream total order)
+	commitCounter int64
+	state         map[string]stateEntry
+	applied       map[string]struct{} // action_id -> applied (R3.6 idempotency)
+	agentState    map[string]types.AgentState
+	privateMsgs   []PrivateIndexEntry
+	wakeAt        map[string]time.Time
+	metrics       Metrics
+	budgetCalls   int
+	budgetTokens  int
+	budgetCost    float64
+	sessionDone   bool
+	endReason     string
+}
+
+func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storage.Store, records storage.Records, q queue.Queue) (*Hub, error) {
+	if err := validateConfig(&cfg); err != nil {
+		return nil, err
+	}
+	h := &Hub{
+		cfg:         cfg,
+		store:       store,
+		records:     records,
+		q:           q,
+		dataDir:     dataDir,
+		streamSeq:   map[types.StreamID]int64{},
+		eventSeq:    map[string]int64{},
+		eventCommit: map[string]int64{},
+		state:       map[string]stateEntry{},
+		applied:     map[string]struct{}{},
+		agentState:  map[string]types.AgentState{},
+		wakeAt:      map[string]time.Time{},
+	}
+	// Rebuild stream counters and identity indexes from durable events
+	// (R3.12 startup reconciliation; also covers crash recovery, R6.1).
+	for _, stream := range h.candidateStreams() {
+		key := storage.StreamKey{Session: cfg.SessionID, Stream: stream}
+		objs, err := store.ListAfter(ctx, key, 0, 0)
+		if err != nil {
+			return nil, err
+		}
+		next := int64(1)
+		for _, o := range objs {
+			var ev types.Event
+			if err := json.Unmarshal(o.Data, &ev); err != nil {
+				return nil, fmt.Errorf("world: corrupt event at %s seq %d: %w", stream, o.Seq, err)
+			}
+			if ev.SchemaVersion != types.SchemaVersion {
+				return nil, fmt.Errorf("world: event schema version %d at %s seq %d unsupported (current %d); migration required (R6.6)",
+					ev.SchemaVersion, stream, o.Seq, types.SchemaVersion)
+			}
+			h.eventSeq[ev.EventID] = o.Seq
+			if o.Seq >= next {
+				next = o.Seq + 1
+			}
+			if types.IsPrivate(stream) && ev.EventType == types.EventPrivateNote {
+				var pl types.PrivateNotePayload
+				if err := json.Unmarshal(ev.Payload, &pl); err == nil {
+					recv, _ := types.PrivateRecipient(stream)
+					h.privateMsgs = append(h.privateMsgs, PrivateIndexEntry{
+						EventID: ev.EventID, Seq: o.Seq, From: ev.Actor, To: recv,
+						Text: pl.Text, CreatedAt: ev.CreatedAt,
+					})
+				}
+			}
+		}
+		h.streamSeq[stream] = next
+	}
+	// Rebuild applied-action set and agent states from durable records.
+	for _, agent := range cfg.Agents {
+		h.agentState[agent] = types.AgentActive
+		entries, err := records.ListRecords(ctx, "decisions", agent)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			var d types.Decision
+			if err := json.Unmarshal(e.Data, &d); err != nil {
+				continue // skip unreadable; recovery scans again per-agent
+			}
+			if d.Stage.AtLeast(types.StageActionApplied) {
+				h.applied[d.ActionID] = struct{}{}
+			}
+		}
+		if data, err := records.ReadRecord(ctx, "checkpoints", agent, "checkpoint.json"); err == nil {
+			var cp types.Checkpoint
+			if err := json.Unmarshal(data, &cp); err == nil {
+				if cp.AgentState != "" {
+					h.agentState[agent] = cp.AgentState
+				}
+			}
+		}
+	}
+	return h, nil
+}
+
+func validateConfig(cfg *SessionConfig) error {
+	if cfg.SessionID == "" {
+		return errors.New("world: empty session id")
+	}
+	if len(cfg.Agents) == 0 {
+		return errors.New("world: no agents configured")
+	}
+	seen := map[string]bool{}
+	for _, a := range cfg.Agents {
+		if a == "" || seen[a] {
+			return fmt.Errorf("world: invalid or duplicate agent %q", a)
+		}
+		seen[a] = true
+	}
+	if cfg.ConflictPolicy == "" {
+		cfg.ConflictPolicy = PolicyLWW
+	}
+	if cfg.ConflictPolicy != PolicyLWW && cfg.ConflictPolicy != PolicyReject {
+		return fmt.Errorf("world: unknown conflict policy %q", cfg.ConflictPolicy)
+	}
+	if cfg.SessionState == "" {
+		cfg.SessionState = types.SessionRunning
+	}
+	return nil
+}
+
+func (h *Hub) candidateStreams() []types.StreamID {
+	streams := []types.StreamID{types.StreamPublic, types.StreamState, types.StreamInterventions}
+	for _, a := range h.cfg.Agents {
+		streams = append(streams, types.PrivateStream(a))
+	}
+	return streams
+}
+
+func (h *Hub) agentExists(agentID string) bool {
+	for _, a := range h.cfg.Agents {
+		if a == agentID {
+			return true
+		}
+	}
+	return false
+}
+
+// SessionID returns the session identifier.
+func (h *Hub) SessionID() string { return h.cfg.SessionID }
+
+// Queue exposes the wake-up queue dispatcher (wiring and tests; agent
+// code never uses it directly — agents receive wakes through their runner).
+func (h *Hub) Queue() queue.Queue { return h.q }
+
+// Topic returns the session topic.
+func (h *Hub) Topic() string { return h.cfg.Topic }
+
+// Config returns a copy of the session config.
+func (h *Hub) Config() SessionConfig {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.cfg
+}
+
+// Append validates and commits an event: it allocates the stream_seq
+// (single serialized writer, R3.4), persists the immutable object, updates
+// projections, then pushes in-process wake-up signals (R3.5, D1). It is
+// idempotent on event identity (R3.10).
+func (h *Hub) Append(ctx context.Context, ev types.Event) (types.Event, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out, _, err := h.commitLocked(ctx, ev, queue.ReasonEvent)
+	return out, err
+}
+
+// commitLocked allocates seq, persists, indexes, projects and wakes.
+// Returns the event and whether it already existed (idempotent re-commit).
+// Caller must hold h.mu.
+func (h *Hub) commitLocked(ctx context.Context, ev types.Event, reason queue.Reason) (types.Event, bool, error) {
+	if err := h.validateEnvelopeLocked(&ev); err != nil {
+		return ev, false, err
+	}
+	if ev.EventID == "" {
+		ev.EventID = types.NewEventID()
+	}
+	// Identity dedup (R3.10): re-committing a known event is a no-op.
+	if seq, ok := h.eventSeq[ev.EventID]; ok {
+		ev.StreamSeq = seq
+		ev.SessionID = h.cfg.SessionID
+		if ev.SchemaVersion == 0 {
+			ev.SchemaVersion = types.SchemaVersion
+		}
+		return ev, true, nil
+	}
+	ev.SessionID = h.cfg.SessionID
+	if ev.CreatedAt.IsZero() {
+		ev.CreatedAt = time.Now().UTC()
+	}
+	if ev.SchemaVersion == 0 {
+		ev.SchemaVersion = types.SchemaVersion
+	}
+	seq := h.streamSeq[ev.StreamID]
+	h.streamSeq[ev.StreamID] = seq + 1
+	ev.StreamSeq = seq
+
+	key := storage.StreamKey{Session: h.cfg.SessionID, Stream: ev.StreamID}
+	if err := h.store.Put(ctx, key, seq, &ev); err != nil {
+		if errors.Is(err, storage.ErrAlreadyExists) {
+			// Concurrent/duplicate commit of the same seq: treat as existing.
+			h.eventSeq[ev.EventID] = seq
+			return ev, true, nil
+		}
+		return ev, false, err
+	}
+	h.eventSeq[ev.EventID] = seq
+	h.commitCounter++
+	h.eventCommit[ev.EventID] = h.commitCounter
+	h.metrics.recordCommit()
+
+	// World-state index update for state changes (R3.9, R3.11).
+	if ev.EventType == types.EventStateChange {
+		var pl types.StateChangePayload
+		if err := json.Unmarshal(ev.Payload, &pl); err == nil {
+			h.state[pl.Key] = stateEntry{Value: pl.Value, Seq: seq, CommitSeq: h.commitCounter, Writer: ev.Actor, UpdatedAt: ev.CreatedAt}
+		}
+	}
+	// Observer-only private index (R3.8): maintained for the observer,
+	// never exposed to agent prompts.
+	if types.IsPrivate(ev.StreamID) && ev.EventType == types.EventPrivateNote {
+		var pl types.PrivateNotePayload
+		if err := json.Unmarshal(ev.Payload, &pl); err == nil {
+			recv, _ := types.PrivateRecipient(ev.StreamID)
+			h.privateMsgs = append(h.privateMsgs, PrivateIndexEntry{
+				EventID: ev.EventID, Seq: seq, From: ev.Actor, To: recv,
+				Text: pl.Text, CreatedAt: ev.CreatedAt,
+			})
+		}
+	}
+	// Projections are mutable and reconstructable (R3.2); a projection
+	// failure never fails a commit and is repaired by RebuildProjections.
+	h.updateProjections(ev)
+
+	h.dispatchWakesLocked(ev, reason)
+	return ev, false, nil
+}
+
+func (h *Hub) validateEnvelopeLocked(ev *types.Event) error {
+	if !types.KnownStream(ev.StreamID) {
+		return fmt.Errorf("world: unknown stream %q", ev.StreamID)
+	}
+	if !types.KnownEventType(ev.EventType) {
+		return fmt.Errorf("world: unknown event type %q", ev.EventType)
+	}
+	if ev.Actor == "" {
+		return errors.New("world: event actor is required")
+	}
+	if ev.SchemaVersion != 0 && ev.SchemaVersion != types.SchemaVersion {
+		return fmt.Errorf("world: event schema version %d unsupported (current %d)", ev.SchemaVersion, types.SchemaVersion)
+	}
+	if types.IsPrivate(ev.StreamID) {
+		recv, ok := types.PrivateRecipient(ev.StreamID)
+		if !ok || ev.Recipient == nil || *ev.Recipient != recv {
+			return errors.New("world: private event recipient must match its stream")
+		}
+	} else if ev.Recipient != nil {
+		return errors.New("world: only private events carry a recipient")
+	}
+	return nil
+}
+
+// dispatchWakesLocked pushes content-free wake-up signals in-process at
+// commit time (R3.5, D1). Wake-up delivery is never the sole mechanism for
+// event processing (R3.3): recovery comes from cursors + reconciliation.
+func (h *Hub) dispatchWakesLocked(ev types.Event, reason queue.Reason) {
+	targets := h.wakeTargetsLocked(ev)
+	now := time.Now()
+	for _, a := range targets {
+		h.q.Mark(queue.WakeSignal{AgentID: a, Reason: reason})
+		h.wakeAt[a] = now
+	}
+}
+
+func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
+	if ev.EventType == types.EventLifecycle {
+		return nil // control plane: no agent wakes
+	}
+	switch {
+	case types.IsPrivate(ev.StreamID):
+		recv, _ := types.PrivateRecipient(ev.StreamID)
+		if h.agentExists(recv) {
+			return []string{recv}
+		}
+		return nil
+	case ev.StreamID == types.StreamPublic, ev.StreamID == types.StreamInterventions:
+		out := make([]string, len(h.cfg.Agents))
+		copy(out, h.cfg.Agents)
+		return out
+	case ev.StreamID == types.StreamState:
+		var pl types.StateChangePayload
+		if err := json.Unmarshal(ev.Payload, &pl); err != nil {
+			out := make([]string, len(h.cfg.Agents))
+			copy(out, h.cfg.Agents)
+			return out
+		}
+		var out []string
+		for _, a := range h.cfg.Agents {
+			if h.interestedIn(a, pl.Key) {
+				out = append(out, a)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// interestedIn implements the state subscription index (R3.9),
+// reconstructed from session configuration.
+func (h *Hub) interestedIn(agent, key string) bool {
+	subs, ok := h.cfg.Subscriptions[agent]
+	if !ok || len(subs) == 0 {
+		return true // default: all agents observe all state
+	}
+	for _, s := range subs {
+		if s == "*" || s == key {
+			return true
+		}
+	}
+	return false
+}
+
+// ReadResult is the outcome of one authorized read cycle (R3.4).
+type ReadResult struct {
+	Batches map[types.StreamID][]types.Event
+	Cursors map[types.StreamID]int64 // cursor position before the read
+}
+
+// subscribedStreams returns the streams an agent is authorized to read
+// (R2.7: access control is centralized here; agent code never touches
+// storage).
+func (h *Hub) subscribedStreams(agentID string) []types.StreamID {
+	streams := []types.StreamID{types.StreamPublic, types.StreamState, types.StreamInterventions}
+	if h.agentExists(agentID) {
+		streams = append(streams, types.PrivateStream(agentID))
+	}
+	return streams
+}
+
+// ReadUnread returns the events after each of the agent's persisted
+// cursors on its subscribed streams. It is the ONLY read path available to
+// agent code (R2.7).
+func (h *Hub) ReadUnread(ctx context.Context, agentID string) (*ReadResult, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.agentExists(agentID) {
+		return nil, fmt.Errorf("world: unknown agent %q", agentID)
+	}
+	cp, err := h.loadCheckpoint(ctx, agentID)
+	if err != nil {
+		return nil, err
+	}
+	res := &ReadResult{Batches: map[types.StreamID][]types.Event{}, Cursors: map[types.StreamID]int64{}}
+	for _, stream := range h.subscribedStreams(agentID) {
+		cursor := int64(-1)
+		if v, ok := cp.Cursors[string(stream)]; ok {
+			cursor = v
+		}
+		res.Cursors[stream] = cursor
+		key := storage.StreamKey{Session: h.cfg.SessionID, Stream: stream}
+		objs, err := h.store.ListAfter(ctx, key, cursor, 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range objs {
+			var ev types.Event
+			if err := json.Unmarshal(o.Data, &ev); err != nil {
+				return nil, fmt.Errorf("world: corrupt event %s seq %d: %w", stream, o.Seq, err)
+			}
+			res.Batches[stream] = append(res.Batches[stream], ev)
+		}
+	}
+	return res, nil
+}
+
+// ListEventsAfter is an authorized read of one stream after a sequence
+// number. Private streams are readable only by their recipient (R2.7).
+func (h *Hub) ListEventsAfter(ctx context.Context, agentID string, stream types.StreamID, afterSeq int64, limit int) ([]types.Event, error) {
+	if types.IsPrivate(stream) {
+		recv, ok := types.PrivateRecipient(stream)
+		if !ok || (!h.agentExists(agentID) || agentID != recv) {
+			return nil, fmt.Errorf("world: agent %q is not authorized for %s", agentID, stream)
+		}
+	} else if agentID != "" && !h.agentExists(agentID) {
+		return nil, fmt.Errorf("world: unknown agent %q", agentID)
+	}
+	return h.listStream(ctx, stream, afterSeq, limit)
+}
+
+func (h *Hub) listStream(ctx context.Context, stream types.StreamID, afterSeq int64, limit int) ([]types.Event, error) {
+	key := storage.StreamKey{Session: h.cfg.SessionID, Stream: stream}
+	objs, err := h.store.ListAfter(ctx, key, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]types.Event, 0, len(objs))
+	for _, o := range objs {
+		var ev types.Event
+		if err := json.Unmarshal(o.Data, &ev); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, nil
+}
+
+// ValidationError is a deterministic validation failure (R2.3, R4.4 layer
+// 1). LLM-based checks are a deferred hook and never authoritative.
+type ValidationError struct {
+	Code    string
+	Message string
+}
+
+func (e *ValidationError) Error() string { return e.Message }
+
+func validationErr(code, format string, args ...any) error {
+	return &ValidationError{Code: code, Message: fmt.Sprintf(format, args...)}
+}
+
+// ValidateAction enforces the action schema, permissions and argument
+// bounds BEFORE any application (R2.3). Invalid actions are never partially
+// applied.
+func (h *Hub) ValidateAction(agentID string, a types.Action) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.agentExists(agentID) {
+		return validationErr("unknown_agent", "agent %q is not part of this session", agentID)
+	}
+	if a.SchemaVersion != types.SchemaVersion {
+		return validationErr("schema_version", "schema_version must be %d", types.SchemaVersion)
+	}
+	switch a.Action {
+	case types.ActionSay:
+		if strings.TrimSpace(a.Text) == "" {
+			return validationErr("text", "say requires non-empty text")
+		}
+		if len(a.Text) > 8000 {
+			return validationErr("text", "say text exceeds 8000 characters")
+		}
+	case types.ActionNote:
+		if !h.cfg.PrivateChannel {
+			return validationErr("private_disabled", "private messaging is not enabled for this session")
+		}
+		if a.To == "" {
+			return validationErr("to", "note requires a recipient")
+		}
+		if a.To == agentID {
+			return validationErr("to", "note recipient must be another agent")
+		}
+		if !h.agentExists(a.To) {
+			return validationErr("to", "unknown recipient %q", a.To)
+		}
+		if strings.TrimSpace(a.Text) == "" {
+			return validationErr("text", "note requires non-empty text")
+		}
+		if len(a.Text) > 4000 {
+			return validationErr("text", "note text exceeds 4000 characters")
+		}
+	case types.ActionChangeState:
+		if len(a.Key) == 0 || len(a.Key) > 64 {
+			return validationErr("key", "change_state key must be 1..64 characters")
+		}
+		for _, r := range a.Key {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-') {
+				return validationErr("key", "change_state key may only contain [A-Za-z0-9_.-]")
+			}
+		}
+		if len(a.Value) == 0 {
+			return validationErr("value", "change_state requires a value")
+		}
+		if len(a.Value) > 16384 {
+			return validationErr("value", "change_state value exceeds 16384 bytes")
+		}
+	case types.ActionWait:
+		if a.SleepMS < 0 || a.SleepMS > 3600000 {
+			return validationErr("sleep_ms", "wait sleep_ms must be within [0, 3600000]")
+		}
+	case types.ActionStop:
+		// no arguments
+	default:
+		return validationErr("action", "unknown action %q", a.Action)
+	}
+	return nil
+}
+
+// ApplyOutcome reports the result of an idempotent action application.
+type ApplyOutcome struct {
+	Duplicate bool          // action was already applied; this was a no-op (R3.6)
+	Events    []types.Event // events committed by this application
+}
+
+// PersistDecision durably records a decision at its current lifecycle
+// stage (R3.6). Stage transitions are persisted by rewriting the record.
+func (h *Hub) PersistDecision(ctx context.Context, d *types.Decision) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.persistDecisionLocked(ctx, d)
+}
+
+func (h *Hub) persistDecisionLocked(ctx context.Context, d *types.Decision) error {
+	d.UpdatedAt = time.Now().UTC()
+	if d.SchemaVersion == 0 {
+		d.SchemaVersion = types.SchemaVersion
+	}
+	data, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	return h.records.WriteRecord(ctx, "decisions", d.AgentID, d.DecisionID+".json", data)
+}
+
+// SetPendingDecision records in-progress work in the checkpoint so
+// recovery can resume unfinished work (R3.6, R4.3).
+func (h *Hub) SetPendingDecision(ctx context.Context, agentID string, d *types.Decision) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cp, err := h.loadCheckpoint(ctx, agentID)
+	if err != nil {
+		return err
+	}
+	cp.Pending = &types.PendingDecision{
+		DecisionID: d.DecisionID,
+		ActionID:   d.ActionID,
+		Stage:      d.Stage,
+		ReadRanges: d.CursorRanges,
+	}
+	cp.UpdatedAt = time.Now().UTC()
+	return h.saveCheckpoint(ctx, cp)
+}
+
+// SavePendingRead persists the EVENTS_READ stage of the lifecycle (R3.6):
+// a crash before a decision exists leaves durable evidence, so recovery
+// re-runs the cycle (the interrupted LLM request may be repeated, R4.3).
+func (h *Hub) SavePendingRead(ctx context.Context, agentID string, ranges []types.CursorRange) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.agentExists(agentID) {
+		return fmt.Errorf("world: unknown agent %q", agentID)
+	}
+	cp, err := h.loadCheckpoint(ctx, agentID)
+	if err != nil {
+		return err
+	}
+	cp.Pending = &types.PendingDecision{Stage: types.StageEventsRead, ReadRanges: ranges}
+	cp.AgentState = types.AgentActive
+	cp.SleepUntil = nil
+	cp.UpdatedAt = time.Now().UTC()
+	return h.saveCheckpoint(ctx, cp)
+}
+
+// ApplyDecision applies a validated decision idempotently via its stable
+// action_id (R3.6): re-applying an already-applied action is a no-op, not
+// a duplicate. Events derived from actions carry deterministic event IDs,
+// so a re-commit after a crash is recognized by event identity (R3.10).
+func (h *Hub) ApplyDecision(ctx context.Context, d types.Decision) (ApplyOutcome, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, dup := h.applied[d.ActionID]; dup {
+		h.metrics.recordApplyDuplicate()
+		return ApplyOutcome{Duplicate: true}, nil
+	}
+	if !h.agentExists(d.AgentID) {
+		return ApplyOutcome{}, fmt.Errorf("world: unknown agent %q", d.AgentID)
+	}
+	start := time.Now()
+	var outcome ApplyOutcome
+	var err error
+	switch d.Action.Action {
+	case types.ActionSay:
+		var ev types.Event
+		ev, _, err = h.commitLocked(ctx, h.buildSayEvent(d), queue.ReasonEvent)
+		if err == nil {
+			outcome.Events = append(outcome.Events, ev)
+		}
+	case types.ActionNote:
+		if err = h.commitNoteLocked(ctx, d, &outcome); err == nil {
+			// note committed private + public stub; wakes dispatched per event
+		}
+	case types.ActionChangeState:
+		var ev types.Event
+		ev, err = h.applyChangeStateLocked(ctx, d)
+		if err == nil {
+			outcome.Events = append(outcome.Events, ev)
+		}
+		if errors.Is(err, ErrStateConflict) {
+			// Terminal rejection under the reject policy: the decision is
+			// recorded as failed by the caller; the cursor still advances so
+			// the batch is not reprocessed forever.
+			return ApplyOutcome{}, err
+		}
+	case types.ActionWait, types.ActionStop:
+		// No durable events; state transitions are recorded separately.
+	default:
+		err = fmt.Errorf("world: unknown action %q", d.Action.Action)
+	}
+	if err != nil {
+		h.metrics.recordError()
+		return ApplyOutcome{}, err
+	}
+	h.applied[d.ActionID] = struct{}{}
+	d.Stage = types.StageActionApplied
+	if werr := h.persistDecisionLocked(ctx, &d); werr != nil {
+		return outcome, werr
+	}
+	h.metrics.recordApplyLatency(time.Since(start))
+	return outcome, nil
+}
+
+func (h *Hub) buildSayEvent(d types.Decision) types.Event {
+	pl := types.MessagePayload{
+		Text:      d.Action.Text,
+		Causation: types.Causation{CausedBy: d.TriggerEvents, ActionID: d.ActionID},
+	}
+	payload, _ := json.Marshal(pl)
+	return types.Event{
+		EventID:   types.ActionEventID(d.ActionID, "say"),
+		StreamID:  types.StreamPublic,
+		EventType: types.EventMessage,
+		Actor:     d.AgentID,
+		CreatedAt: time.Now().UTC(),
+		Payload:   payload,
+	}
+}
+
+// commitNoteLocked commits the private note event and its public stub
+// (R3.8, R5.2): whisper text lives only in the private event and the
+// observer index; the public log gets a stub only.
+func (h *Hub) commitNoteLocked(ctx context.Context, d types.Decision, outcome *ApplyOutcome) error {
+	to := d.Action.To
+	notePL := types.PrivateNotePayload{
+		Text:      d.Action.Text,
+		Causation: types.Causation{CausedBy: d.TriggerEvents, ActionID: d.ActionID},
+	}
+	notePayload, _ := json.Marshal(notePL)
+	recv := to
+	note := types.Event{
+		EventID:   types.ActionEventID(d.ActionID, "note-"+types.StreamID(to).Slug()),
+		StreamID:  types.PrivateStream(to),
+		EventType: types.EventPrivateNote,
+		Actor:     d.AgentID,
+		Recipient: &recv,
+		CreatedAt: time.Now().UTC(),
+		Payload:   notePayload,
+	}
+	note, _, err := h.commitLocked(ctx, note, queue.ReasonEvent)
+	if err != nil {
+		return err
+	}
+	outcome.Events = append(outcome.Events, note)
+	stubPL := types.NoteStubPayload{
+		To:          to,
+		NoteEventID: note.EventID,
+		NoteSeq:     note.StreamSeq,
+		Stub:        fmt.Sprintf("passes a private note to %s", to),
+	}
+	stubPayload, _ := json.Marshal(stubPL)
+	stub := types.Event{
+		EventID:   types.ActionEventID(d.ActionID, "stub"),
+		StreamID:  types.StreamPublic,
+		EventType: types.EventPrivateNoteStub,
+		Actor:     d.AgentID,
+		CreatedAt: time.Now().UTC(),
+		Payload:   stubPayload,
+	}
+	stub, _, err = h.commitLocked(ctx, stub, queue.ReasonEvent)
+	if err != nil {
+		return err
+	}
+	outcome.Events = append(outcome.Events, stub)
+	return nil
+}
+
+// ApplyChangeState is the exported single serialized world-state mutation
+// path (R3.11). causedBy are the event IDs the write was decided against;
+// if the key changed after those, the per-key conflict policy applies:
+// last-writer-wins with the conflict recorded as an event, or rejection.
+func (h *Hub) ApplyChangeState(ctx context.Context, agent, key string, value json.RawMessage, causedBy []string, actionID string) (types.Event, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	d := types.Decision{
+		AgentID:       agent,
+		ActionID:      actionID,
+		TriggerEvents: causedBy,
+		Action:        types.Action{Action: types.ActionChangeState, Key: key, Value: value},
+	}
+	return h.applyChangeStateLocked(ctx, d)
+}
+
+// applyChangeStateLocked performs the serialized state write. Caller must
+// hold h.mu.
+func (h *Hub) applyChangeStateLocked(ctx context.Context, d types.Decision) (types.Event, error) {
+	key := d.Action.Key
+	prev, had := h.state[key]
+	conflict := false
+	var superseded int64
+	if had && len(d.TriggerEvents) > 0 {
+		// Conflict detection uses the GLOBAL commit order (R3.11): stream
+		// seqs are per-stream counters and must not be compared across
+		// streams. The key conflicts when it changed after the newest event
+		// the decision was made against.
+		maxTrig := int64(-1)
+		for _, id := range d.TriggerEvents {
+			if c, ok := h.eventCommit[id]; ok && c > maxTrig {
+				maxTrig = c
+			}
+		}
+		if maxTrig >= 0 && prev.CommitSeq > maxTrig {
+			conflict = true
+			superseded = prev.Seq
+			if h.cfg.ConflictPolicy == PolicyReject {
+				return types.Event{}, fmt.Errorf("%w: key %q changed after the decision's trigger batch (superseded seq %d)", ErrStateConflict, key, superseded)
+			}
+		}
+	}
+	pl := types.StateChangePayload{
+		Key:           key,
+		Value:         d.Action.Value,
+		Conflict:      conflict,
+		SupersededSeq: superseded,
+		Causation:     types.Causation{CausedBy: d.TriggerEvents, ActionID: d.ActionID},
+	}
+	payload, _ := json.Marshal(pl)
+	ev := types.Event{
+		StreamID:  types.StreamState,
+		EventType: types.EventStateChange,
+		Actor:     d.AgentID,
+		CreatedAt: time.Now().UTC(),
+		Payload:   payload,
+	}
+	if d.ActionID != "" {
+		ev.EventID = types.ActionEventID(d.ActionID, "state")
+	}
+	ev, _, err := h.commitLocked(ctx, ev, queue.ReasonEvent)
+	if err != nil {
+		return ev, err
+	}
+	return ev, nil
+}
+
+// AdvanceCursor persists the CURSOR_ADVANCED lifecycle stage (R3.6):
+// cursors move to the processed ranges and pending work is cleared. Cursor
+// advancement never makes an unapplied action unrecoverable: recovery
+// inspects persisted lifecycle state first (R3.6).
+func (h *Hub) AdvanceCursor(ctx context.Context, agentID string, ranges []types.CursorRange) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cp, err := h.loadCheckpoint(ctx, agentID)
+	if err != nil {
+		return err
+	}
+	for _, r := range ranges {
+		cur, ok := cp.Cursors[string(r.Stream)]
+		if !ok || r.To > cur {
+			cp.Cursors[string(r.Stream)] = r.To
+		}
+	}
+	cp.Pending = nil
+	cp.SleepUntil = nil
+	cp.SessionState = h.cfg.SessionState
+	cp.UpdatedAt = time.Now().UTC()
+	cp.SchemaVersion = types.SchemaVersion
+	return h.saveCheckpoint(ctx, cp)
+}
+
+func (h *Hub) saveCheckpoint(ctx context.Context, cp *types.Checkpoint) error {
+	data, err := json.Marshal(cp)
+	if err != nil {
+		return err
+	}
+	return h.records.WriteRecord(ctx, "checkpoints", cp.AgentID, "checkpoint.json", data)
+}
+
+// LoadCheckpoint returns the agent's durable checkpoint, creating a
+// default one if absent.
+func (h *Hub) LoadCheckpoint(ctx context.Context, agentID string) (*types.Checkpoint, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.loadCheckpoint(ctx, agentID)
+}
+
+func (h *Hub) loadCheckpoint(ctx context.Context, agentID string) (*types.Checkpoint, error) {
+	data, err := h.records.ReadRecord(ctx, "checkpoints", agentID, "checkpoint.json")
+	if err == nil {
+		var cp types.Checkpoint
+		if uerr := json.Unmarshal(data, &cp); uerr == nil {
+			if cp.Cursors == nil {
+				cp.Cursors = map[string]int64{}
+			}
+			return &cp, nil
+		}
+		return nil, fmt.Errorf("world: corrupt checkpoint for %q", agentID)
+	}
+	if !errors.Is(err, storage.ErrNotFound) {
+		return nil, err
+	}
+	cp := types.DefaultCheckpoint(h.cfg.SessionID, agentID, h.subscribedStreams(agentID))
+	cp.ModelSettings = h.cfg.ModelSettings[agentID]
+	cp.PersonaVersion = ""
+	if err := h.saveCheckpoint(ctx, cp); err != nil {
+		return nil, err
+	}
+	return cp, nil
+}
+
+// PendingWork is unfinished durable work recovered at startup (R3.6,
+// R4.3, R6.1).
+type PendingWork struct {
+	AgentID    string
+	Checkpoint types.Checkpoint
+	Decision   *types.Decision // nil => interrupted before a decision existed
+}
+
+// RecoverPending scans durable decision records and checkpoints for
+// unfinished lifecycle work (R3.6). It is idempotent.
+func (h *Hub) RecoverPending(ctx context.Context) ([]PendingWork, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []PendingWork
+	for _, agent := range h.cfg.Agents {
+		cp, err := h.loadCheckpoint(ctx, agent)
+		if err != nil {
+			return nil, err
+		}
+		// Durable evidence of unfinished work is the checkpoint's pending
+		// stage (R3.6): every cycle persists EVENTS_READ before deciding,
+		// and CURSOR_ADVANCED clears it only after the full lifecycle
+		// completed. A decision record alone never implies unfinished work
+		// (an applied-and-advanced decision keeps its record forever).
+		if cp.Pending == nil {
+			continue
+		}
+		var dec *types.Decision
+		if cp.Pending.DecisionID != "" {
+			if data, err := h.records.ReadRecord(ctx, "decisions", agent, cp.Pending.DecisionID+".json"); err == nil {
+				var d types.Decision
+				if err := json.Unmarshal(data, &d); err == nil {
+					dec = &d
+				}
+			}
+		}
+		out = append(out, PendingWork{AgentID: agent, Checkpoint: *cp, Decision: dec})
+	}
+	return out, nil
+}
+
+// Reconcile compares agent cursors against durable event streams and
+// re-enqueues wake-ups for any unread events (R3.3, R3.12). It covers
+// crash recovery (cursor-advance and commit are separate writes) and is
+// idempotent: a second run changes nothing.
+func (h *Hub) Reconcile(ctx context.Context) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, agent := range h.cfg.Agents {
+		cp, err := h.loadCheckpoint(ctx, agent)
+		if err != nil {
+			return err
+		}
+		for _, stream := range h.subscribedStreams(agent) {
+			cursor := int64(-1)
+			if v, ok := cp.Cursors[string(stream)]; ok {
+				cursor = v
+			}
+			key := storage.StreamKey{Session: h.cfg.SessionID, Stream: stream}
+			objs, err := h.store.ListAfter(ctx, key, cursor, 1)
+			if err != nil {
+				return err
+			}
+			if len(objs) > 0 {
+				h.q.Mark(queue.WakeSignal{AgentID: agent, Reason: queue.ReasonReconcile})
+				break
+			}
+		}
+		if cp.Pending != nil {
+			h.q.Mark(queue.WakeSignal{AgentID: agent, Reason: queue.ReasonReconcile})
+		}
+	}
+	return nil
+}
+
+// TransitionSession records a session lifecycle transition as a durable
+// event (R2.8) and updates session.json.
+func (h *Hub) TransitionSession(ctx context.Context, to types.SessionState, reason string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	from := h.cfg.SessionState
+	if !types.ValidSessionTransition(from, to) {
+		return fmt.Errorf("world: invalid session transition %s -> %s", from, to)
+	}
+	pl := types.LifecyclePayload{Scope: "session", ID: h.cfg.SessionID, From: string(from), To: string(to), Reason: reason}
+	payload, _ := json.Marshal(pl)
+	ev := types.Event{
+		StreamID:  types.StreamInterventions,
+		EventType: types.EventLifecycle,
+		Actor:     "system",
+		CreatedAt: time.Now().UTC(),
+		Payload:   payload,
+	}
+	if _, _, err := h.commitLocked(ctx, ev, queue.ReasonEvent); err != nil {
+		return err
+	}
+	h.cfg.SessionState = to
+	if to == types.SessionCompleted {
+		h.sessionDone = true
+		h.endReason = reason
+	}
+	data, err := json.MarshalIndent(&h.cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return h.records.WriteSessionConfig(ctx, data)
+}
+
+// TransitionAgent records an agent lifecycle transition (R2.9) as a
+// durable event and persists it in the agent's checkpoint.
+func (h *Hub) TransitionAgent(ctx context.Context, agentID string, to types.AgentState, reason string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.agentExists(agentID) {
+		return fmt.Errorf("world: unknown agent %q", agentID)
+	}
+	from := h.agentState[agentID]
+	if from == "" {
+		from = types.AgentActive
+	}
+	if from == to {
+		return nil
+	}
+	if !types.ValidAgentTransition(from, to) {
+		return fmt.Errorf("world: invalid agent transition %s -> %s for %q", from, to, agentID)
+	}
+	pl := types.LifecyclePayload{Scope: "agent", ID: agentID, From: string(from), To: string(to), Reason: reason}
+	payload, _ := json.Marshal(pl)
+	ev := types.Event{
+		StreamID:  types.StreamInterventions,
+		EventType: types.EventLifecycle,
+		Actor:     agentID,
+		CreatedAt: time.Now().UTC(),
+		Payload:   payload,
+	}
+	if _, _, err := h.commitLocked(ctx, ev, queue.ReasonEvent); err != nil {
+		return err
+	}
+	h.agentState[agentID] = to
+	if cp, err := h.loadCheckpoint(ctx, agentID); err == nil {
+		cp.AgentState = to
+		cp.SessionState = h.cfg.SessionState
+		cp.UpdatedAt = time.Now().UTC()
+		if err := h.saveCheckpoint(ctx, cp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetAgentSleep durably records voluntary suspension (R2.4, R2.9): WAITING
+// with an optional agent-controlled sleep deadline. A WAITING agent does
+// not prevent session completion (R2.9).
+func (h *Hub) SetAgentSleep(ctx context.Context, agentID string, until *time.Time) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.agentExists(agentID) {
+		return fmt.Errorf("world: unknown agent %q", agentID)
+	}
+	cp, err := h.loadCheckpoint(ctx, agentID)
+	if err != nil {
+		return err
+	}
+	if until != nil {
+		cp.AgentState = types.AgentWaiting
+		h.agentState[agentID] = types.AgentWaiting
+		cp.SleepUntil = until
+	} else {
+		if cp.AgentState != types.AgentStopped && cp.AgentState != types.AgentFailed {
+			cp.AgentState = types.AgentActive
+			h.agentState[agentID] = types.AgentActive
+		}
+		cp.SleepUntil = nil
+	}
+	cp.UpdatedAt = time.Now().UTC()
+	return h.saveCheckpoint(ctx, cp)
+}
+
+// AgentStates returns a copy of the agent lifecycle states (R2.9).
+func (h *Hub) AgentStates() map[string]types.AgentState {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make(map[string]types.AgentState, len(h.cfg.Agents))
+	for _, a := range h.cfg.Agents {
+		st := h.agentState[a]
+		if st == "" {
+			st = types.AgentActive
+		}
+		out[a] = st
+	}
+	return out
+}
+
+// SessionStatus returns the current session state and end reason.
+func (h *Hub) SessionStatus() (types.SessionState, string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.cfg.SessionState, h.endReason
+}
+
+// InjectIntervention is the external event injection API (R4.5): it
+// publishes an intervention object to events/interventions/, validates the
+// schema, processes idempotently by external ID, and preserves an audit
+// record (the event itself). Interventions do not bypass privacy or event
+// rules.
+func (h *Hub) InjectIntervention(ctx context.Context, source, externalID, text string, data json.RawMessage) (types.Event, bool, error) {
+	if strings.TrimSpace(source) == "" {
+		return types.Event{}, false, validationErr("source", "intervention requires a source identity")
+	}
+	if strings.TrimSpace(externalID) == "" {
+		return types.Event{}, false, validationErr("id", "intervention requires a unique id")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	eventID := "evt_int_" + types.NewSessionID(externalID) // deterministic, filesystem-safe
+	if _, ok := h.eventSeq[eventID]; ok {
+		// Idempotent re-injection: return the committed event.
+		objs, err := h.store.ListAfter(ctx, storage.StreamKey{Session: h.cfg.SessionID, Stream: types.StreamInterventions}, 0, 0)
+		if err != nil {
+			return types.Event{}, false, err
+		}
+		for _, o := range objs {
+			var ev types.Event
+			if err := json.Unmarshal(o.Data, &ev); err == nil && ev.EventID == eventID {
+				return ev, true, nil
+			}
+		}
+	}
+	pl := types.InterventionPayload{Source: source, Text: text, Data: data}
+	payload, _ := json.Marshal(pl)
+	ev := types.Event{
+		EventID:   eventID,
+		StreamID:  types.StreamInterventions,
+		EventType: types.EventIntervention,
+		Actor:     source,
+		CreatedAt: time.Now().UTC(),
+		Payload:   payload,
+	}
+	out, _, err := h.commitLocked(ctx, ev, queue.ReasonEvent)
+	if err != nil {
+		return types.Event{}, false, err
+	}
+	return out, false, nil
+}
+
+// WriteArtifact stores an observer-controlled session artifact (R5.1).
+func (h *Hub) WriteArtifact(ctx context.Context, name string, data []byte) error {
+	return h.records.WriteRecord(ctx, "artifacts", "", name, data)
+}
+
+// StateView is one key's current world-state value (R3.2 projection).
+type StateView struct {
+	Value     json.RawMessage `json:"value"`
+	Seq       int64           `json:"seq"`
+	Writer    string          `json:"writer"`
+	UpdatedAt time.Time       `json:"updated_at"`
+}
+
+// StateSnapshot returns the current world-state snapshot (observable world,
+// R2.6).
+func (h *Hub) StateSnapshot() map[string]StateView {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make(map[string]StateView, len(h.state))
+	for k, v := range h.state {
+		out[k] = StateView{Value: v.Value, Seq: v.Seq, Writer: v.Writer, UpdatedAt: v.UpdatedAt}
+	}
+	return out
+}
+
+// Metrics returns the session metrics collector (R5.6).
+func (h *Hub) Metrics() *Metrics { return &h.metrics }
+
+// RecordValidationRetry counts a bounded validation/repair attempt (R5.6).
+func (h *Hub) RecordValidationRetry() { h.metrics.recordValidationRetry() }
+
+// RecordProcessError counts a processing error (R5.6).
+func (h *Hub) RecordProcessError() { h.metrics.recordError() }
+
+// RecordRecoveryAttempt counts a crash-recovery resume (R5.6, R6.1).
+func (h *Hub) RecordRecoveryAttempt() { h.metrics.recordRecovery() }
+
+// BeginCycle is called by an agent at the start of a processing cycle. It
+// records event-to-wake-up latency (R5.6): durable commit time -> agent
+// cycle start, measured separately from LLM decision latency.
+func (h *Hub) BeginCycle(agentID string) {
+	h.mu.Lock()
+	ct, ok := h.wakeAt[agentID]
+	if ok {
+		delete(h.wakeAt, agentID)
+	}
+	h.mu.Unlock()
+	if ok {
+		h.metrics.recordWakeLatency(time.Since(ct))
+	}
+}
+
+// projectionPaths returns the projection file locations (R3.2).
+func (h *Hub) projectionPaths() (transcript, stateSnap, privateIndex string) {
+	base := filepath.Join(h.dataDir, h.cfg.SessionID, "projections")
+	return filepath.Join(base, "public", "conversation.md"),
+		filepath.Join(base, "state", "state.json"),
+		filepath.Join(base, "private_index.jsonl")
+}
+
+func ensureDir(path string) error {
+	return os.MkdirAll(filepath.Dir(path), 0o755)
+}

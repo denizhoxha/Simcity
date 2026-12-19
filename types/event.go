@@ -1,0 +1,120 @@
+// Package types is the shared kernel (R2.2): event envelope, decision
+// records, lifecycle enums, personas, checkpoints. It has no dependencies
+// on any other corridor module.
+package types
+
+import (
+	"encoding/json"
+	"strings"
+	"time"
+)
+
+// SchemaVersion is the current version of the event/decision/checkpoint
+// schemas (R3.4, R6.6). Readers MUST handle older versions per the
+// documented migration policy: an unknown version is rejected explicitly,
+// never silently reinterpreted (no silent format changes).
+const SchemaVersion = 1
+
+// StreamID identifies an immutable event stream within a session.
+type StreamID string
+
+const (
+	StreamPublic        StreamID = "public"
+	StreamState         StreamID = "state"
+	StreamInterventions StreamID = "interventions"
+)
+
+const privatePrefix = "private:"
+
+// IsPrivate reports whether s addresses a per-recipient private stream
+// ("private:<recipient>", R3.2/R3.8).
+func IsPrivate(s StreamID) bool { return strings.HasPrefix(string(s), privatePrefix) }
+
+// PrivateStream returns the private stream ID for a recipient.
+func PrivateStream(recipient string) StreamID { return StreamID(privatePrefix + recipient) }
+
+// PrivateRecipient extracts the recipient from a private stream ID.
+func PrivateRecipient(s StreamID) (string, bool) {
+	if !IsPrivate(s) {
+		return "", false
+	}
+	return string(s)[len(privatePrefix):], true
+}
+
+// Slug is the filesystem-safe stream path component (R3.2 layout).
+func (s StreamID) Slug() string {
+	if r, ok := PrivateRecipient(s); ok {
+		return "private/" + sanitizePathComponent(r)
+	}
+	return string(s)
+}
+
+func sanitizePathComponent(s string) string {
+	return strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(s)
+}
+
+// EventType enumerates durable event kinds. Unknown types are rejected by
+// readers per the migration policy (R6.6); the set is additive across
+// schema versions.
+type EventType string
+
+const (
+	EventMessage         EventType = "message"           // public say
+	EventPrivateNote     EventType = "private_note"      // whisper, private stream only
+	EventPrivateNoteStub EventType = "private_note_stub" // public stub (R5.2)
+	EventStateChange     EventType = "state_change"      // world-state mutation (R3.11)
+	EventIntervention    EventType = "intervention"      // external injection (R4.5)
+	EventLifecycle       EventType = "lifecycle"         // session/agent lifecycle (R2.8/R2.9)
+)
+
+// KnownEventType reports whether t is a recognized event type.
+func KnownEventType(t EventType) bool {
+	switch t {
+	case EventMessage, EventPrivateNote, EventPrivateNoteStub,
+		EventStateChange, EventIntervention, EventLifecycle:
+		return true
+	}
+	return false
+}
+
+// KnownStream reports whether s is one of the four stream families.
+func KnownStream(s StreamID) bool {
+	switch s {
+	case StreamPublic, StreamState, StreamInterventions:
+		return true
+	default:
+		return IsPrivate(s)
+	}
+}
+
+// Event is the durable event envelope (R3.4). The JSON field set is
+// exactly as specified; causation/source metadata for echo dedup (R3.10)
+// lives inside Payload (see SQ-01), not as an envelope field.
+type Event struct {
+	EventID       string          `json:"event_id"` // globally unique (UUIDv7-derived)
+	SessionID     string          `json:"session_id"`
+	StreamID      StreamID        `json:"stream_id"`
+	StreamSeq     int64           `json:"stream_seq"` // allocated by the world's single serialized writer
+	EventType     EventType       `json:"event_type"`
+	Actor         string          `json:"actor"`
+	Recipient     *string         `json:"recipient"`  // null unless the event is recipient-scoped
+	CreatedAt     time.Time       `json:"created_at"` // RFC3339
+	SchemaVersion int             `json:"schema_version"`
+	Payload       json.RawMessage `json:"payload"`
+}
+
+// Cursor is the durable per-(agent, stream) processing position (R3.4).
+// Seq is the last processed stream_seq; -1 means nothing processed yet.
+type Cursor struct {
+	AgentID string
+	Stream  StreamID
+	Seq     int64
+}
+
+// CursorRange records an inclusive processed range on one stream (R2.3:
+// decisions carry triggering event IDs or a cursor range).
+type CursorRange struct {
+	Stream StreamID `json:"stream"`
+	From   int64    `json:"from"` // exclusive: cursor position before this cycle
+	To     int64    `json:"to"`   // inclusive: highest seq consumed this cycle
+}

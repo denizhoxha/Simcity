@@ -1,0 +1,183 @@
+package world
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"corridor/types"
+)
+
+// Projections are mutable, human-readable reconstructions of durable
+// events (R3.2, R3.7): the public transcript, the current-state snapshot,
+// and the observer-only private index. They are always reconstructable
+// from durable events and checkpoints; a projection failure never fails a
+// commit.
+
+// RenderTranscriptLine renders one public event as a transcript line.
+// Returns false for event kinds that do not appear in the public
+// transcript.
+func RenderTranscriptLine(ev types.Event) (string, bool) {
+	ts := ev.CreatedAt.Format(time.RFC3339)
+	switch ev.EventType {
+	case types.EventMessage:
+		var pl types.MessagePayload
+		if err := json.Unmarshal(ev.Payload, &pl); err != nil {
+			return fmt.Sprintf("- [%d] %s %s: <undecodable>", ev.StreamSeq, ts, ev.Actor), true
+		}
+		return fmt.Sprintf("- [%d] %s %s: %s", ev.StreamSeq, ts, ev.Actor, pl.Text), true
+	case types.EventPrivateNoteStub:
+		var pl types.NoteStubPayload
+		if err := json.Unmarshal(ev.Payload, &pl); err != nil {
+			return "", false
+		}
+		// R5.2: stub text only; whisper text never appears here.
+		return fmt.Sprintf("- [%d] %s %s %s", ev.StreamSeq, ts, ev.Actor, pl.Stub), true
+	case types.EventIntervention:
+		var pl types.InterventionPayload
+		if err := json.Unmarshal(ev.Payload, &pl); err != nil {
+			return "", false
+		}
+		return fmt.Sprintf("- [%d] %s INTERVENTION from %s: %s", ev.StreamSeq, ts, pl.Source, pl.Text), true
+	default:
+		return "", false
+	}
+}
+
+// BuildTranscript renders the human-readable transcript from durable
+// public-stream events in stream_seq order (R3.7: ordering comes from
+// stream_seq, never from listing order). Used for T15 export
+// reconstruction.
+func BuildTranscript(events []types.Event) string {
+	var b strings.Builder
+	b.WriteString("# Corridor public transcript\n\n")
+	for _, ev := range events {
+		line, ok := RenderTranscriptLine(ev)
+		if !ok {
+			continue
+		}
+		b.WriteString(line + "\n")
+	}
+	return b.String()
+}
+
+// updateProjections incrementally maintains projections after a commit.
+// Caller must hold h.mu.
+func (h *Hub) updateProjections(ev types.Event) {
+	transcriptPath, statePath, indexPaths := h.projectionPaths()
+	switch {
+	case ev.EventType == types.EventStateChange:
+		h.writeStateProjection(statePath)
+	default:
+		if line, ok := RenderTranscriptLine(ev); ok {
+			appendLine(transcriptPath, line)
+		}
+	}
+	if types.IsPrivate(ev.StreamID) && ev.EventType == types.EventPrivateNote {
+		var pl types.PrivateNotePayload
+		if err := json.Unmarshal(ev.Payload, &pl); err == nil {
+			recv, _ := types.PrivateRecipient(ev.StreamID)
+			entry := PrivateIndexEntry{
+				EventID: ev.EventID, Seq: ev.StreamSeq, From: ev.Actor, To: recv,
+				Text: pl.Text, CreatedAt: ev.CreatedAt,
+			}
+			if data, err := json.Marshal(entry); err == nil {
+				appendLine(indexPaths, string(data))
+			}
+		}
+	}
+}
+
+func appendLine(path, line string) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return // projections are rebuildable; never fail a commit (R3.2)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	f.WriteString(line + "\n")
+}
+
+// writeStateProjection rewrites the current-state snapshot. It is invoked
+// from commitLocked, which already holds h.mu, so it does not lock.
+func (h *Hub) writeStateProjection(statePath string) {
+	snapshot := make(map[string]StateView, len(h.state))
+	for k, v := range h.state {
+		snapshot[k] = StateView{Value: v.Value, Seq: v.Seq, Writer: v.Writer, UpdatedAt: v.UpdatedAt}
+	}
+	data, err := json.MarshalIndent(snapshot, "", "  ")
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+		return
+	}
+	tmp := statePath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return
+	}
+	os.Rename(tmp, statePath)
+}
+
+// RebuildProjections reconstructs all projections from durable events
+// (R3.2: projections MUST be reconstructable from durable events). It is
+// observer-controlled and idempotent.
+func (h *Hub) RebuildProjections(ctx context.Context) error {
+	transcriptPath, statePath, indexPath := h.projectionPaths()
+
+	public, err := h.listStream(ctx, types.StreamPublic, 0, 0)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(transcriptPath), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(transcriptPath, []byte(BuildTranscript(public)), 0o644); err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	snapshot := make(map[string]StateView, len(h.state))
+	for k, v := range h.state {
+		snapshot[k] = StateView{Value: v.Value, Seq: v.Seq, Writer: v.Writer, UpdatedAt: v.UpdatedAt}
+	}
+	h.mu.Unlock()
+	data, err := json.MarshalIndent(snapshot, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(statePath, data, 0o644); err != nil {
+		return err
+	}
+
+	// Observer-only private index (R3.8): rebuilt from per-recipient
+	// private events; never included in any agent prompt.
+	h.mu.Lock()
+	index := append([]PrivateIndexEntry(nil), h.privateMsgs...)
+	h.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(indexPath), 0o755); err != nil {
+		return err
+	}
+	var b strings.Builder
+	for _, e := range index {
+		line, err := json.Marshal(e)
+		if err != nil {
+			continue
+		}
+		b.Write(line)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(indexPath, []byte(b.String()), 0o644); err != nil {
+		return err
+	}
+	return nil
+}

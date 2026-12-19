@@ -1,0 +1,128 @@
+// Corridor — an event-driven, modular-monolith multi-agent world
+// (requirements_corridor_v0.3.1-fs.md). One binary, one process: the
+// runner hosts the event streams, the queues and all agents (R2.1). The
+// only runtime requirement is an LLM endpoint (R1.7); ZERO external
+// infrastructure (D1, R6.4).
+//
+// main.go is the composition root only (R2.2): it loads personas and wires
+// modules. Secrets come from environment variables named in flags/config —
+// never embedded here, in objects, logs or exports (R6.5).
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"corridor/agents"
+	"corridor/llm"
+	"corridor/types"
+)
+
+func main() {
+	var (
+		dataDir        = flag.String("data-dir", "corridor-data", "local data directory (R3.2)")
+		topic          = flag.String("topic", "The core billing service is failing under load. The war room must decide today: rip it out and rebuild as event-driven, or patch the monolith and buy time? Tomas has already started a spike nobody asked for.", "session topic")
+		personasDir    = flag.String("personas", "personas", "persona folders (R2.5)")
+		agentFilter    = flag.String("agents", "", "comma-separated subset of persona names to run (default: all)")
+		sessionID      = flag.String("session-id", "", "resume an existing session instead of creating one")
+		llmURL         = flag.String("llm-url", "http://127.0.0.1:8000/v1/chat/completions", "OpenAI-compatible chat completions endpoint (R4.6)")
+		llmModel       = flag.String("llm-model", "Duckets/Qwen4-35B-A3B-Splash-8bit", "model name")
+		llmKeyEnv      = flag.String("llm-key-env", "", "name of the env var holding the LLM API key (R6.5); empty = no auth")
+		temperature    = flag.Float64("temperature", 0.7, "sampling temperature")
+		maxLLMCalls    = flag.Int("max-llm-calls", 0, "session budget: max LLM calls (0 = unlimited, R5.6)")
+		maxTokens      = flag.Int("max-tokens", 0, "session budget: max tokens (0 = unlimited)")
+		maxCost        = flag.Float64("max-cost", 0, "session budget: max estimated USD cost (0 = unlimited)")
+		maxWallClock   = flag.Float64("max-wall-clock", 0, "session budget: max wall-clock seconds (0 = unlimited)")
+		conflictPolicy = flag.String("conflict-policy", "lww", "world-state conflict policy: lww | reject (R3.11)")
+		privateCh      = flag.Bool("private", true, "enable the private note channel (M3)")
+		skipLLMCheck   = flag.Bool("skip-llm-check", false, "skip the LLM endpoint reachability diagnostic (R6.4)")
+		maxRepair      = flag.Int("max-repair", 3, "bounded repair attempts on invalid LLM output (R4.4)")
+	)
+	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	personas, err := agents.LoadPersonas(*personasDir)
+	if err != nil {
+		log.Fatalf("corridor: load personas: %v", err)
+	}
+	if *agentFilter != "" {
+		filtered := map[string]*types.Persona{}
+		for _, name := range strings.Split(*agentFilter, ",") {
+			name = strings.TrimSpace(name)
+			if p, ok := personas[name]; ok {
+				filtered[name] = p
+			} else {
+				log.Fatalf("corridor: unknown persona %q (available: %s)", name, sortedKeys(personas))
+			}
+		}
+		personas = filtered
+	}
+
+	cfg := agents.RunnerConfig{
+		DataDir:        *dataDir,
+		SessionID:      *sessionID,
+		Topic:          *topic,
+		Personas:       personas,
+		ConflictPolicy: *conflictPolicy,
+		PrivateChannel: *privateCh,
+		Budgets: types.Budgets{
+			MaxLLMCalls:     *maxLLMCalls,
+			MaxTokens:       *maxTokens,
+			MaxCostUSD:      *maxCost,
+			MaxWallClockSec: *maxWallClock,
+		},
+		SkipLLMCheck:      *skipLLMCheck,
+		MaxRepairAttempts: *maxRepair,
+		LLM: llm.Config{
+			BaseURL:     *llmURL,
+			Model:       *llmModel,
+			APIKeyEnv:   *llmKeyEnv,
+			Temperature: *temperature,
+			Timeout:     120 * time.Second,
+			MaxRetries:  2,
+		},
+	}
+
+	runner, err := agents.NewRunner(ctx, cfg)
+	if err != nil {
+		log.Fatalf("corridor: %v", err)
+	}
+
+	log.Printf("corridor: session %s (data dir %s, %d agents, private channel %v, conflict policy %s)",
+		runner.SessionID(), *dataDir, len(personas), *privateCh, *conflictPolicy)
+
+	if err := runner.Run(ctx); err != nil {
+		log.Printf("corridor: run ended: %v", err)
+	}
+
+	// Session report (R5.6): percentiles as well as averages.
+	snap := runner.MetricsSnapshot()
+	st, reason := runner.Hub().SessionStatus()
+	log.Printf("corridor: session %s state=%s reason=%q", runner.SessionID(), st, reason)
+	report, _ := json.MarshalIndent(snap, "", "  ")
+	fmt.Println(string(report))
+}
+
+func sortedKeys(m map[string]*types.Persona) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	// simple insertion sort; persona counts are tiny
+	for i := 1; i < len(keys); i++ {
+		for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
+			keys[j], keys[j-1] = keys[j-1], keys[j]
+		}
+	}
+	return strings.Join(keys, ", ")
+}

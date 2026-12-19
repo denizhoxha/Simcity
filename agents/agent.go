@@ -1,0 +1,412 @@
+package agents
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"corridor/llm"
+	"corridor/queue"
+	"corridor/types"
+	"corridor/world"
+)
+
+// errAgentDone ends the agent goroutine (stop, FAILED, or shutdown).
+var errAgentDone = errors.New("agents: agent cycle finished")
+
+// Agent is one runner goroutine's state: wake -> read -> decide -> act.
+type Agent struct {
+	id                  string
+	persona             *types.Persona
+	hub                 *world.Hub
+	q                   queue.Queue
+	aq                  queue.AgentQueue
+	backend             llm.Backend
+	cfg                 *RunnerConfig
+	runner              *Runner
+	state               types.AgentState
+	sleepUntil          time.Time
+	consecutiveFailures int
+}
+
+// resumePending resumes unfinished durable work from the persisted
+// lifecycle (R3.6, R6.1): it never re-runs an applied action (idempotent
+// via action_id) and never silently resumes a FAILED agent (R2.9).
+func (a *Agent) resumePending(ctx context.Context) error {
+	cp, err := a.hub.LoadCheckpoint(ctx, a.id)
+	if err != nil {
+		return err
+	}
+	if cp.AgentState != "" {
+		a.state = cp.AgentState
+	}
+	if cp.SleepUntil != nil && cp.SleepUntil.After(time.Now()) {
+		a.sleepUntil = *cp.SleepUntil
+	}
+	// FAILED requires inspection and does not silently resume (R2.9).
+	if a.state == types.AgentFailed || a.state == types.AgentStopped {
+		return nil
+	}
+	works, err := a.hub.RecoverPending(ctx)
+	if err != nil {
+		return err
+	}
+	var mine *world.PendingWork
+	for i := range works {
+		if works[i].AgentID == a.id {
+			mine = &works[i]
+			break
+		}
+	}
+	if mine == nil {
+		return nil
+	}
+	a.hub.RecordRecoveryAttempt()
+	if mine.Decision == nil {
+		// Interrupted before a decision existed (EVENTS_READ pending): the
+		// interrupted LLM request may be repeated on recovery (R4.3). Fall
+		// through to the normal loop, which re-reads events.
+		return nil
+	}
+	d := mine.Decision
+	if d.Stage.AtLeast(types.StageActionApplied) || d.Failed != "" {
+		// Applied (or terminally rejected) but the cursor was not advanced:
+		// advance only; re-application would be a no-op anyway (R3.6).
+		return a.hub.AdvanceCursor(ctx, a.id, d.CursorRanges)
+	}
+	// DECISION_CREATED / DECISION_PERSISTED: apply idempotently, then
+	// advance. The action is applied at most once per action_id (R3.6, T6).
+	_, aerr := a.hub.ApplyDecision(ctx, *d)
+	if aerr != nil && !errors.Is(aerr, world.ErrStateConflict) {
+		return aerr
+	}
+	if errors.Is(aerr, world.ErrStateConflict) {
+		d.Failed = aerr.Error()
+		if perr := a.hub.PersistDecision(ctx, d); perr != nil {
+			return perr
+		}
+	}
+	return a.hub.AdvanceCursor(ctx, a.id, d.CursorRanges)
+}
+
+// cycle runs one durable lifecycle: EVENTS_READ -> DECISION_CREATED ->
+// DECISION_PERSISTED -> ACTION_APPLIED -> CURSOR_ADVANCED (R3.6). Every
+// stage transition is persisted; a crash at any point leaves durable
+// evidence for recovery.
+func (a *Agent) cycle(ctx context.Context) error {
+	h := a.hub
+
+	// --- EVENTS_READ -------------------------------------------------------
+	res, err := h.ReadUnread(ctx, a.id)
+	if err != nil {
+		return a.handleCycleError(ctx, err)
+	}
+	h.BeginCycle(a.id) // R5.6: event-to-wake latency, measured separately
+	ranges := cursorRanges(res)
+	if err := h.SavePendingRead(ctx, a.id, ranges); err != nil {
+		return a.handleCycleError(ctx, err)
+	}
+	if err := a.runner.fault("after_events_read"); err != nil {
+		return errAgentDone
+	}
+
+	// --- budget gate is per LLM attempt (R5.6 enforced, R6.2 safety cap);
+	//     it lives inside the repair loop below so repair attempts count too.
+
+	// --- decide: prompt + bounded repair on invalid output (R4.4) ----------
+	sysBase, user := a.buildPrompt(ctx, res)
+	var (
+		action    types.Action
+		valErrors []string
+		tokensIn  int
+		tokensOut int
+		latency   time.Duration
+		attempts  int
+		valid     bool
+	)
+	maxAttempts := a.cfg.MaxRepairAttempts + 1
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		attempts = attempt
+		if err := h.BeginLLMCall(); err != nil {
+			var be *world.ErrBudgetExceeded
+			if errors.As(err, &be) {
+				a.runner.requestEnd(ctx, "budget: "+be.Reason)
+				return errAgentDone
+			}
+			return a.handleCycleError(ctx, err)
+		}
+		sysMsg := sysBase
+		if attempt > 1 {
+			sysMsg += "\n\nYour previous response was invalid: " +
+				strings.Join(valErrors, "; ") +
+				"\nRespond with exactly one valid JSON action object and nothing else."
+		}
+		start := time.Now()
+		result, cerr := a.backend.Complete(ctx, sysMsg, user)
+		latency = time.Since(start)
+		if cerr != nil {
+			return a.handleLLMError(ctx, cerr)
+		}
+		tokensIn += result.Usage.InputTokens
+		tokensOut += result.Usage.OutputTokens
+		act, perr := parseAction(result.Content)
+		if perr != nil {
+			h.RecordValidationRetry()
+			valErrors = append(valErrors, perr.Error())
+			continue
+		}
+		if verr := h.ValidateAction(a.id, *act); verr != nil {
+			h.RecordValidationRetry()
+			valErrors = append(valErrors, verr.Error())
+			continue
+		}
+		action = *act
+		valid = true
+		break
+	}
+	cost := a.backend.Config().EstimatedCost(llm.Usage{InputTokens: tokensIn, OutputTokens: tokensOut})
+	h.RecordLLMUsage(tokensIn, tokensOut, cost, latency)
+
+	if !valid {
+		// Bounded repair exhausted -> safe path (R4.4): wait + error record.
+		return a.fallbackWait(ctx, ranges, attempts, valErrors, tokensIn, tokensOut, latency)
+	}
+
+	// --- DECISION_CREATED -> DECISION_PERSISTED ----------------------------
+	d := types.Decision{
+		DecisionID:    types.NewDecisionID(),
+		ActionID:      types.NewActionID(),
+		SessionID:     h.SessionID(),
+		AgentID:       a.id,
+		Action:        action,
+		TriggerEvents: triggerIDs(res),
+		CursorRanges:  ranges,
+		Stage:         types.StageDecisionCreated,
+		Validation:    &types.ValidationResult{OK: true, Attempts: attempts},
+		Model:         a.backend.Config().Model,
+		PromptVersion: PromptVersion,
+		ConfigVersion: ConfigVersion,
+		TokensIn:      tokensIn,
+		TokensOut:     tokensOut,
+		LatencyMS:     latency.Milliseconds(),
+		CreatedAt:     time.Now().UTC(),
+		SchemaVersion: types.SchemaVersion,
+	}
+	if err := h.PersistDecision(ctx, &d); err != nil {
+		return a.handleCycleError(ctx, err)
+	}
+	if err := a.runner.fault("after_decision_persisted"); err != nil {
+		return errAgentDone
+	}
+	d.Stage = types.StageDecisionPersisted
+	if err := h.PersistDecision(ctx, &d); err != nil {
+		return a.handleCycleError(ctx, err)
+	}
+	if err := h.SetPendingDecision(ctx, a.id, &d); err != nil {
+		return a.handleCycleError(ctx, err)
+	}
+
+	// --- ACTION_APPLIED (idempotent via stable action_id, R3.6) ------------
+	if err := a.runner.fault("before_apply"); err != nil {
+		return errAgentDone
+	}
+	if _, aerr := h.ApplyDecision(ctx, d); aerr != nil {
+		if errors.Is(aerr, world.ErrStateConflict) {
+			// Terminal rejection under the reject policy (R3.11): record the
+			// failure durably and advance the cursor so the batch is not
+			// reprocessed forever; the next cycle decides on fresher state.
+			d.Failed = aerr.Error()
+			if perr := h.PersistDecision(ctx, &d); perr != nil {
+				return a.handleCycleError(ctx, perr)
+			}
+			a.consecutiveFailures++
+			if err := h.AdvanceCursor(ctx, a.id, ranges); err != nil {
+				return a.handleCycleError(ctx, err)
+			}
+			return nil
+		}
+		return a.handleCycleError(ctx, aerr)
+	}
+	if err := a.runner.fault("after_apply"); err != nil {
+		return errAgentDone
+	}
+
+	// --- CURSOR_ADVANCED ----------------------------------------------------
+	if err := h.AdvanceCursor(ctx, a.id, ranges); err != nil {
+		return a.handleCycleError(ctx, err)
+	}
+	a.consecutiveFailures = 0
+
+	// --- post-action lifecycle (R2.4, R2.9, R6.2) ---------------------------
+	switch action.Action {
+	case types.ActionWait:
+		if action.SleepMS > 0 {
+			// Agent-controlled timed sleep; no world tick (R2.4).
+			a.sleepUntil = time.Now().Add(time.Duration(action.SleepMS) * time.Millisecond)
+			if err := h.SetAgentSleep(ctx, a.id, &a.sleepUntil); err != nil {
+				return a.handleCycleError(ctx, err)
+			}
+			a.state = types.AgentWaiting
+		} else {
+			// Consecutive decision cycle without external events (R2.4):
+			// self-wake once. Autonomy does not mean a busy loop.
+			a.q.Mark(queue.WakeSignal{AgentID: a.id, Reason: queue.ReasonSelf})
+		}
+	case types.ActionStop:
+		if err := h.TransitionAgent(ctx, a.id, types.AgentStopped, "agent decided to stop"); err != nil {
+			return a.handleCycleError(ctx, err)
+		}
+		a.state = types.AgentStopped
+		a.runner.requestEndIfAllStopped(ctx)
+		return errAgentDone
+	}
+	return nil
+}
+
+// fallbackWait implements the safe failure path (R4.4): on validation
+// repair exhaustion the action falls back to wait and an error record is
+// durably kept; the agent transitions per R2.9 (FAILED only after bounded
+// consecutive failures).
+func (a *Agent) fallbackWait(ctx context.Context, ranges []types.CursorRange, attempts int, valErrors []string, tokensIn, tokensOut int, latency time.Duration) error {
+	h := a.hub
+	d := types.Decision{
+		DecisionID:    types.NewDecisionID(),
+		ActionID:      types.NewActionID(),
+		SessionID:     h.SessionID(),
+		AgentID:       a.id,
+		Action:        types.Action{SchemaVersion: types.SchemaVersion, Action: types.ActionWait},
+		CursorRanges:  ranges,
+		Stage:         types.StageDecisionCreated,
+		Validation:    &types.ValidationResult{OK: false, Attempts: attempts, Errors: valErrors, Fallback: true},
+		Model:         a.backend.Config().Model,
+		PromptVersion: PromptVersion,
+		ConfigVersion: ConfigVersion,
+		TokensIn:      tokensIn,
+		TokensOut:     tokensOut,
+		LatencyMS:     latency.Milliseconds(),
+		CreatedAt:     time.Now().UTC(),
+		SchemaVersion: types.SchemaVersion,
+	}
+	if err := h.PersistDecision(ctx, &d); err != nil {
+		return a.handleCycleError(ctx, err)
+	}
+	d.Stage = types.StageDecisionPersisted
+	if err := h.PersistDecision(ctx, &d); err != nil {
+		return a.handleCycleError(ctx, err)
+	}
+	if _, err := h.ApplyDecision(ctx, d); err != nil {
+		return a.handleCycleError(ctx, err)
+	}
+	if err := h.AdvanceCursor(ctx, a.id, ranges); err != nil {
+		return a.handleCycleError(ctx, err)
+	}
+	a.consecutiveFailures++
+	if a.consecutiveFailures >= a.cfg.MaxConsecutiveFailures {
+		a.markFailed(ctx, fmt.Errorf("validation repair exhausted %d times consecutively", a.consecutiveFailures))
+	}
+	return nil
+}
+
+// handleLLMError applies bounded retry semantics (R4.6, R6.1): the backend
+// already performed its bounded retries; if the agent keeps failing it
+// transitions to FAILED (terminal, R2.9) instead of looping forever, while
+// the rest of the session continues (recoverable execution).
+func (a *Agent) handleLLMError(ctx context.Context, err error) error {
+	a.consecutiveFailures++
+	a.hub.RecordProcessError()
+	if a.consecutiveFailures >= a.cfg.MaxConsecutiveFailures {
+		a.markFailed(ctx, err)
+		return errAgentDone
+	}
+	// Schedule another cycle after a bounded backoff (no world tick).
+	select {
+	case <-ctx.Done():
+		return errAgentDone
+	case <-time.After(a.cfg.RetryBackoff):
+	}
+	a.q.Mark(queue.WakeSignal{AgentID: a.id, Reason: queue.ReasonSelf})
+	return nil
+}
+
+func (a *Agent) handleCycleError(ctx context.Context, err error) error {
+	a.hub.RecordProcessError()
+	a.consecutiveFailures++
+	if a.consecutiveFailures >= a.cfg.MaxConsecutiveFailures {
+		a.markFailed(ctx, err)
+		return errAgentDone
+	}
+	select {
+	case <-ctx.Done():
+		return errAgentDone
+	case <-time.After(a.cfg.RetryBackoff):
+	}
+	a.q.Mark(queue.WakeSignal{AgentID: a.id, Reason: queue.ReasonSelf})
+	return nil
+}
+
+func (a *Agent) markFailed(ctx context.Context, cause error) {
+	_ = a.hub.TransitionAgent(ctx, a.id, types.AgentFailed, cause.Error())
+	a.state = types.AgentFailed
+}
+
+func markFailedBestEffort(ctx context.Context, a *Agent, cause error) {
+	_ = a.hub.TransitionAgent(ctx, a.id, types.AgentFailed, "recovery failed: "+cause.Error())
+	a.state = types.AgentFailed
+}
+
+// parseAction extracts one JSON action object from LLM output, tolerating
+// code fences and surrounding prose. Anything else is invalid (R2.3).
+func parseAction(content string) (*types.Action, error) {
+	s := strings.TrimSpace(content)
+	s = strings.TrimPrefix(s, "```json")
+	s = strings.TrimPrefix(s, "```")
+	s = strings.TrimSuffix(s, "```")
+	s = strings.TrimSpace(s)
+	if i := strings.Index(s, "{"); i >= 0 {
+		if j := strings.LastIndex(s, "}"); j > i {
+			s = s[i : j+1]
+		}
+	}
+	var a types.Action
+	if err := json.Unmarshal([]byte(s), &a); err != nil {
+		return nil, fmt.Errorf("response is not a JSON action object (%v)", err)
+	}
+	return &a, nil
+}
+
+// cursorRanges derives the per-stream processed ranges from a read result.
+func cursorRanges(res *world.ReadResult) []types.CursorRange {
+	out := make([]types.CursorRange, 0, len(res.Cursors))
+	for stream, from := range res.Cursors {
+		to := from
+		for _, ev := range res.Batches[stream] {
+			if ev.StreamSeq > to {
+				to = ev.StreamSeq
+			}
+		}
+		out = append(out, types.CursorRange{Stream: stream, From: from, To: to})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Stream < out[j].Stream })
+	return out
+}
+
+// triggerIDs lists the event IDs processed this cycle, in deterministic
+// (stream, seq) order (R2.3: decisions carry triggering event IDs).
+func triggerIDs(res *world.ReadResult) []string {
+	var ids []string
+	streams := make([]string, 0, len(res.Batches))
+	for s := range res.Batches {
+		streams = append(streams, string(s))
+	}
+	sort.Strings(streams)
+	for _, ss := range streams {
+		for _, ev := range res.Batches[types.StreamID(ss)] {
+			ids = append(ids, ev.EventID)
+		}
+	}
+	return ids
+}
