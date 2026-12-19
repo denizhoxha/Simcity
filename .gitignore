@@ -13,3 +13,5 @@ local-docs/
 
 # OS noise
 .DS_Store
+# Local build output
+/dist/
