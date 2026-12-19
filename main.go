@@ -30,7 +30,7 @@ func main() {
 	var (
 		dataDir        = flag.String("data-dir", "corridor-data", "local data directory (R3.2)")
 		topic          = flag.String("topic", "The core billing service is failing under load. The war room must decide today: rip it out and rebuild as event-driven, or patch the monolith and buy time? Tomas has already started a spike nobody asked for.", "session topic")
-		personasDir    = flag.String("personas", "personas", "persona folders (R2.5)")
+		personasDir    = flag.String("personas", "personas-at-crisis", "persona folders (R2.5)")
 		agentFilter    = flag.String("agents", "", "comma-separated subset of persona names to run (default: all)")
 		sessionID      = flag.String("session-id", "", "resume an existing session instead of creating one")
 		llmURL         = flag.String("llm-url", "http://127.0.0.1:8000/v1/chat/completions", "OpenAI-compatible chat completions endpoint (R4.6)")

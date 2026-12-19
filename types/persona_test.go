@@ -61,11 +61,11 @@ func TestEmptyGuidanceIsNoOverride(t *testing.T) {
 	}
 }
 
-// W-01 regression: all six war-room personas in the repository load with a
+// W-01 regression: all war-room personas in the repository load with a
 // decision-guidance override, so the whisper invitation is durable and not
 // prompt-luck.
 func TestAllRepoPersonasLoadWithGuidance(t *testing.T) {
-	entries, err := os.ReadDir("../personas")
+	entries, err := os.ReadDir("../personas-at-crisis")
 	if err != nil {
 		t.Fatalf("personas dir: %v", err)
 	}
@@ -74,7 +74,7 @@ func TestAllRepoPersonasLoadWithGuidance(t *testing.T) {
 		if !e.IsDir() {
 			continue
 		}
-		p, err := LoadPersona(filepath.Join("../personas", e.Name()))
+		p, err := LoadPersona(filepath.Join("../personas-at-crisis", e.Name()))
 		if err != nil {
 			t.Fatalf("LoadPersona(%s): %v", e.Name(), err)
 		}
@@ -87,8 +87,8 @@ func TestAllRepoPersonasLoadWithGuidance(t *testing.T) {
 		}
 		n++
 	}
-	if n < 6 {
-		t.Fatalf("expected at least 6 personas, found %d", n)
+	if n < 7 {
+		t.Fatalf("expected at least 7 personas, found %d", n)
 	}
 }
 
