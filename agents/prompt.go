@@ -24,7 +24,7 @@ func (a *Agent) buildPrompt(ctx context.Context, res *world.ReadResult) (string,
 
 func (a *Agent) systemPrompt() string {
 	var b strings.Builder
-	b.WriteString("You are " + a.id + ", an agent in the Corridor war-room simulation.\n\n")
+	b.WriteString("You are " + a.id + ", an agent in the Corridor simulation.\n\n")
 	b.WriteString("You are one of several independent agents sharing a durable event world.\n")
 	b.WriteString("There is no world tick and no scheduler: you act when woken by events.\n\n")
 

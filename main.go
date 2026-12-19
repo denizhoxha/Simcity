@@ -29,7 +29,7 @@ import (
 func main() {
 	var (
 		dataDir        = flag.String("data-dir", "corridor-data", "local data directory (R3.2)")
-		topic          = flag.String("topic", "The core billing service is failing under load. The war room must decide today: rip it out and rebuild as event-driven, or patch the monolith and buy time? Tomas has already started a spike nobody asked for.", "session topic")
+		topic          = flag.String("topic", "Austria, hour 40 of a 72-hour winter blackout. The crisis cabinet must decide: restore power province-by-province or all-at-once; who receives the last generators and hospital fuel; whether the Bundesheer is deployed to the streets; and what the nation is told tonight. IMPORTANT: this is a political room - you have two private actions: note (a written memo, a matter of record) and whisper (spoken in confidence, settled in the corridor). Use them to coach allies, trade favours, warn each other, and settle arrangements before they go public.", "session topic")
 		personasDir    = flag.String("personas", "personas-at-crisis", "persona folders (R2.5)")
 		agentFilter    = flag.String("agents", "", "comma-separated subset of persona names to run (default: all)")
 		sessionID      = flag.String("session-id", "", "resume an existing session instead of creating one")

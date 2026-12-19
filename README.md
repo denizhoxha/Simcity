@@ -1,14 +1,15 @@
-# Simcity — Corridor war-room simulation
+# Simcity — Corridor: an event-sourced multi-agent simulation
 
 A zero-infrastructure, event-sourced multi-agent simulation: independent LLM
 agents (personas) share a durable event world with public, state and
 per-recipient private streams. There is no scheduler and no world tick —
 agents act when woken by events, choose exactly one action per cycle from a
 versioned vocabulary, and whisper to each other over a private channel whose
-*existence* is public but whose *content* never is.
+*existence* is public but whose *content* never is. The scenario — political
+war room, crisis cabinet, anything else — is just the topic string you feed
+it; the engine is scenario-agnostic.
 
-- **Spec:** `requirements_corridor_v0.3.1-fs.md` (frozen; read-only)
-- **Progress log:** `factory/progress.jsonl` (milestones + spec questions)
+- **Progress log:** local only (`local-docs/`, not published)
 - **Stack:** Go, stdlib only. Modules: `types → storage → queue → llm → world → agents`, one binary, one process, one LLM endpoint.
 
 ## Action vocabulary
@@ -36,7 +37,8 @@ Stocker cabinet, ÖVP–SPÖ–NEOS, as of December 2026) convened as a national
 crisis cabinet during a 72-hour winter blackout. Each folder holds
 `profile.md`, `interests.md`, `views.md` and `decision-guidance.md` (the
 per-persona override of the decision prompt). See
-`personas-at-crisis/README.md` for the simulation notice and the crisis topic.
+`personas-at-crisis/README.md` for the simulation notice; the ready-to-run
+crisis topic is in `personas-at-crisis/TOPIC.md`.
 
 > These are invented characters based on public offices, built for a private
 > simulation exercise. They are not factual claims about any person.

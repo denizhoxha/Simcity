@@ -1,7 +1,7 @@
 # SIMULATION NOTICE
 
 These are **fictionalized dramatizations** of public figures in their official
-roles, built for a private multi-agent simulation exercise (Corridor war room).
+roles, built for a private multi-agent simulation exercise (Corridor).
 They are NOT factual claims about any person's beliefs, interests or behaviour.
 Every trait here is invented for the simulation and disposable.
 

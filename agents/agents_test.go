@@ -20,7 +20,7 @@ func testPersona(name string) *types.Persona {
 	return &types.Persona{
 		Name: name,
 		Files: map[string]string{
-			"profile.md":   "# " + name + "\nA test agent in the war room.",
+			"profile.md":   "# " + name + "\nA test agent in the simulation.",
 			"interests.md": "deciding things.",
 			"views.md":     "evidence over opinion.",
 		},
@@ -73,7 +73,7 @@ func newRunner(t *testing.T, dir string, o testRunnerOpts) *agents.Runner {
 	cfg := agents.RunnerConfig{
 		DataDir:                dir,
 		SessionID:              o.sessionID,
-		Topic:                  "Test war room topic: rebuild or patch the billing service?",
+		Topic:                  "Test topic: rebuild the billing service or patch it and buy time?",
 		Personas:               personas(o.agents...),
 		Backends:               o.backends,
 		PrivateChannel:         o.private,

@@ -2,6 +2,10 @@
 corridor-data/
 sessions/
 
+# Build instructions, spec, factory log and review docs — kept locally,
+# not part of the published project.
+local-docs/
+
 # Build artifacts
 /corridor
 /corridor-smoke

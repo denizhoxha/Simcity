@@ -61,7 +61,7 @@ func TestEmptyGuidanceIsNoOverride(t *testing.T) {
 	}
 }
 
-// W-01 regression: all war-room personas in the repository load with a
+// W-01 regression: all personas in the repository load with a
 // decision-guidance override, so the whisper invitation is durable and not
 // prompt-luck.
 func TestAllRepoPersonasLoadWithGuidance(t *testing.T) {
