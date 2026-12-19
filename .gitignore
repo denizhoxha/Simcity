@@ -1,0 +1,11 @@
+# Session data is local evidence — never published.
+corridor-data/
+sessions/
+
+# Build artifacts
+/corridor
+/corridor-smoke
+*.test
+
+# OS noise
+.DS_Store
