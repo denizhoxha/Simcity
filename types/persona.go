@@ -11,8 +11,17 @@ import (
 )
 
 // Persona is a folder-based agent persona (R2.5): personas/<Name>/*.md.
-// The folder name is the agent name. An optional DECISION.md overrides the
-// decision prompt for that persona.
+// The folder name is the agent name. An optional decision-guidance.md
+// (legacy name: DECISION.md) overrides the decision prompt for that
+// persona.
+const (
+	// DecisionGuidanceFile is the persona decision-guidance file (R2.5).
+	DecisionGuidanceFile = "decision-guidance.md"
+	// LegacyDecisionFile is the pre-M5 name of the decision-guidance file;
+	// it is still accepted so existing persona folders keep working.
+	LegacyDecisionFile = "DECISION.md"
+)
+
 type Persona struct {
 	Name    string            // folder name = agent name
 	Files   map[string]string // base filename (e.g. "profile.md") -> content
@@ -72,7 +81,7 @@ func (p *Persona) PromptBlock() string {
 	}
 	rest := make([]string, 0, len(p.Files))
 	for n := range p.Files {
-		if !seen[n] && n != "DECISION.md" {
+		if !seen[n] && n != DecisionGuidanceFile && n != LegacyDecisionFile {
 			rest = append(rest, n)
 		}
 	}
@@ -83,11 +92,17 @@ func (p *Persona) PromptBlock() string {
 	return strings.TrimSpace(b.String())
 }
 
-// DecisionOverride returns DECISION.md content if present (R2.5): it
+// DecisionGuidanceOverride returns the decision-guidance content if
+// present (R2.5): decision-guidance.md (or the legacy DECISION.md)
 // overrides the default decision prompt for this persona.
-func (p *Persona) DecisionOverride() (string, bool) {
-	c, ok := p.Files["DECISION.md"]
-	return c, ok && strings.TrimSpace(c) != ""
+func (p *Persona) DecisionGuidanceOverride() (string, bool) {
+	if c, ok := p.Files[DecisionGuidanceFile]; ok && strings.TrimSpace(c) != "" {
+		return c, true
+	}
+	if c, ok := p.Files[LegacyDecisionFile]; ok && strings.TrimSpace(c) != "" {
+		return c, true
+	}
+	return "", false
 }
 
 // Checkpoint is the per-agent recovery checkpoint (R4.3), persisted

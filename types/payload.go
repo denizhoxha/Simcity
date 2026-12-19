@@ -17,15 +17,16 @@ type MessagePayload struct {
 	Causation Causation `json:"causation,omitempty"`
 }
 
-// PrivateNotePayload is the payload of a "private_note" event. Whisper
-// text lives ONLY here and in the observer-only private index (R3.8, R5.2).
+// PrivateNotePayload is the payload of a "private_note" event (and, with
+// the same shape, "private_whisper"). Private message text lives ONLY here
+// and in the observer-only private index (R3.8, R5.2).
 type PrivateNotePayload struct {
 	Text      string    `json:"text"`
 	Causation Causation `json:"causation,omitempty"`
 }
 
 // NoteStubPayload is the payload of the public-stream stub for a private
-// note (R5.2): stub text only, never whisper content.
+// note or whisper (R5.2): stub text only, never private message content.
 type NoteStubPayload struct {
 	To          string `json:"to"`
 	NoteEventID string `json:"note_event_id"`

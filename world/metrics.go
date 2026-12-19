@@ -4,6 +4,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"corridor/types"
 )
 
 // Metrics collects cost and latency quantities per session (R5.6): LLM
@@ -26,6 +28,8 @@ type Metrics struct {
 	processErrors     int
 	recoveryAttempts  int
 	applyDuplicates   int
+	actionsByType     map[string]int // action name -> applied count (M5: additive visibility)
+	notesByRecipient  map[string]int // recipient name -> private note+whisper count (M5)
 }
 
 // MetricsSnapshot is a point-in-time metrics report (R5.6).
@@ -48,6 +52,12 @@ type MetricsSnapshot struct {
 	ApplyLatencyP50Ms    float64 `json:"apply_latency_p50_ms"`
 	ApplyLatencyP95Ms    float64 `json:"apply_latency_p95_ms"`
 	ApplyLatencyAvgMs    float64 `json:"apply_latency_avg_ms"`
+	// ActionsByType counts applied decisions per action kind (say/note/
+	// whisper/change_state/wait/stop). Additive to the R5.6 schema (M5).
+	ActionsByType map[string]int `json:"actions_by_type"`
+	// NotesSentByRecipient counts private note+whisper messages per
+	// recipient. Additive to the R5.6 schema (M5).
+	NotesSentByRecipient map[string]int `json:"notes_sent_by_recipient"`
 }
 
 func (m *Metrics) recordCommit() {
@@ -111,6 +121,24 @@ func (m *Metrics) recordApplyDuplicate() {
 	m.mu.Unlock()
 }
 
+// recordAction counts one successfully applied action (M5: private-channel
+// visibility in metrics without manual decision counting). recipient is
+// only set for the private actions (note/whisper); it is empty otherwise.
+func (m *Metrics) recordAction(action types.ActionType, recipient string) {
+	m.mu.Lock()
+	if m.actionsByType == nil {
+		m.actionsByType = map[string]int{}
+	}
+	m.actionsByType[string(action)]++
+	if recipient != "" {
+		if m.notesByRecipient == nil {
+			m.notesByRecipient = map[string]int{}
+		}
+		m.notesByRecipient[recipient]++
+	}
+	m.mu.Unlock()
+}
+
 func percentile(sorted []float64, p float64) float64 {
 	if len(sorted) == 0 {
 		return 0
@@ -153,6 +181,14 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 	wake := sortedCopy(m.wakeLatMs)
 	dec := sortedCopy(m.decisionLatMs)
 	apply := sortedCopy(m.applyLatMs)
+	actions := make(map[string]int, len(m.actionsByType))
+	for k, v := range m.actionsByType {
+		actions[k] = v
+	}
+	recips := make(map[string]int, len(m.notesByRecipient))
+	for k, v := range m.notesByRecipient {
+		recips[k] = v
+	}
 	return MetricsSnapshot{
 		Commits:              m.commits,
 		LLMCalls:             m.llmCalls,
@@ -172,5 +208,7 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		ApplyLatencyP50Ms:    percentile(apply, 50),
 		ApplyLatencyP95Ms:    percentile(apply, 95),
 		ApplyLatencyAvgMs:    avg(m.applyLatMs),
+		ActionsByType:        actions,
+		NotesSentByRecipient: recips,
 	}
 }

@@ -226,7 +226,7 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 			if o.Seq >= next {
 				next = o.Seq + 1
 			}
-			if types.IsPrivate(stream) && ev.EventType == types.EventPrivateNote {
+			if types.IsPrivate(stream) && isPrivateMessageEvent(ev.EventType) {
 				var pl types.PrivateNotePayload
 				if err := json.Unmarshal(ev.Payload, &pl); err == nil {
 					recv, _ := types.PrivateRecipient(stream)
@@ -391,7 +391,7 @@ func (h *Hub) commitLocked(ctx context.Context, ev types.Event, reason queue.Rea
 	}
 	// Observer-only private index (R3.8): maintained for the observer,
 	// never exposed to agent prompts.
-	if types.IsPrivate(ev.StreamID) && ev.EventType == types.EventPrivateNote {
+	if types.IsPrivate(ev.StreamID) && isPrivateMessageEvent(ev.EventType) {
 		var pl types.PrivateNotePayload
 		if err := json.Unmarshal(ev.Payload, &pl); err == nil {
 			recv, _ := types.PrivateRecipient(ev.StreamID)
@@ -610,24 +610,24 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 		if len(a.Text) > 8000 {
 			return validationErr("text", "say text exceeds 8000 characters")
 		}
-	case types.ActionNote:
+	case types.ActionNote, types.ActionWhisper:
 		if !h.cfg.PrivateChannel {
 			return validationErr("private_disabled", "private messaging is not enabled for this session")
 		}
 		if a.To == "" {
-			return validationErr("to", "note requires a recipient")
+			return validationErr("to", "%s requires a recipient", a.Action)
 		}
 		if a.To == agentID {
-			return validationErr("to", "note recipient must be another agent")
+			return validationErr("to", "%s recipient must be another agent", a.Action)
 		}
 		if !h.agentExists(a.To) {
 			return validationErr("to", "unknown recipient %q", a.To)
 		}
 		if strings.TrimSpace(a.Text) == "" {
-			return validationErr("text", "note requires non-empty text")
+			return validationErr("text", "%s requires non-empty text", a.Action)
 		}
 		if len(a.Text) > 4000 {
-			return validationErr("text", "note text exceeds 4000 characters")
+			return validationErr("text", "%s text exceeds 4000 characters", a.Action)
 		}
 	case types.ActionChangeState:
 		if len(a.Key) == 0 || len(a.Key) > 64 {
@@ -745,10 +745,9 @@ func (h *Hub) ApplyDecision(ctx context.Context, d types.Decision) (ApplyOutcome
 		if err == nil {
 			outcome.Events = append(outcome.Events, ev)
 		}
-	case types.ActionNote:
-		if err = h.commitNoteLocked(ctx, d, &outcome); err == nil {
-			// note committed private + public stub; wakes dispatched per event
-		}
+	case types.ActionNote, types.ActionWhisper:
+		// note/whisper committed private + public stub; wakes dispatched per event
+		err = h.commitPrivateLocked(ctx, d, &outcome)
 	case types.ActionChangeState:
 		var ev types.Event
 		ev, err = h.applyChangeStateLocked(ctx, d)
@@ -770,6 +769,7 @@ func (h *Hub) ApplyDecision(ctx context.Context, d types.Decision) (ApplyOutcome
 		h.metrics.recordError()
 		return ApplyOutcome{}, err
 	}
+	h.metrics.recordAction(d.Action.Action, d.Action.To)
 	h.applied[d.ActionID] = struct{}{}
 	d.Stage = types.StageActionApplied
 	if werr := h.persistDecisionLocked(ctx, &d); werr != nil {
@@ -795,42 +795,64 @@ func (h *Hub) buildSayEvent(d types.Decision) types.Event {
 	}
 }
 
-// commitNoteLocked commits the private note event and its public stub
-// (R3.8, R5.2): whisper text lives only in the private event and the
-// observer index; the public log gets a stub only.
-func (h *Hub) commitNoteLocked(ctx context.Context, d types.Decision, outcome *ApplyOutcome) error {
+// isPrivateMessageEvent reports whether t is one of the per-recipient
+// private message event kinds (note or whisper), both of which feed the
+// observer-only private index and land under events/private/<recipient>/.
+func isPrivateMessageEvent(t types.EventType) bool {
+	return t == types.EventPrivateNote || t == types.EventPrivateWhisper
+}
+
+// commitPrivateLocked commits the private message event and its public
+// stub (R3.8, R5.2): the message text lives only in the private event and
+// the observer index; the public log gets a stub only. The two private
+// actions (note: a matter of record; whisper: spoken in confidence) share
+// this path and differ only in event type, event-ID prefix and stub
+// wording. Event IDs stay deterministic per action (R3.6/R3.10), and the
+// note variants keep their historical IDs so old sessions reconcile
+// unchanged.
+func (h *Hub) commitPrivateLocked(ctx context.Context, d types.Decision, outcome *ApplyOutcome) error {
+	evType := types.EventPrivateNote
+	stubType := types.EventPrivateNoteStub
+	idPrefix := "note"
+	stubWord := "note"
+	if d.Action.Action == types.ActionWhisper {
+		evType = types.EventPrivateWhisper
+		stubType = types.EventPrivateWhisperStub
+		idPrefix = "whisper"
+		stubWord = "whisper"
+	}
 	to := d.Action.To
-	notePL := types.PrivateNotePayload{
+	msgPL := types.PrivateNotePayload{
 		Text:      d.Action.Text,
 		Causation: types.Causation{CausedBy: d.TriggerEvents, ActionID: d.ActionID},
 	}
-	notePayload, _ := json.Marshal(notePL)
+	msgPayload, _ := json.Marshal(msgPL)
 	recv := to
-	note := types.Event{
-		EventID:   types.ActionEventID(d.ActionID, "note-"+types.StreamID(to).Slug()),
+	msg := types.Event{
+		EventID:   types.ActionEventID(d.ActionID, idPrefix+"-"+types.StreamID(to).Slug()),
 		StreamID:  types.PrivateStream(to),
-		EventType: types.EventPrivateNote,
+		EventType: evType,
 		Actor:     d.AgentID,
 		Recipient: &recv,
 		CreatedAt: time.Now().UTC(),
-		Payload:   notePayload,
+		Payload:   msgPayload,
 	}
-	note, _, err := h.commitLocked(ctx, note, queue.ReasonEvent)
+	msg, _, err := h.commitLocked(ctx, msg, queue.ReasonEvent)
 	if err != nil {
 		return err
 	}
-	outcome.Events = append(outcome.Events, note)
+	outcome.Events = append(outcome.Events, msg)
 	stubPL := types.NoteStubPayload{
 		To:          to,
-		NoteEventID: note.EventID,
-		NoteSeq:     note.StreamSeq,
-		Stub:        fmt.Sprintf("passes a private note to %s", to),
+		NoteEventID: msg.EventID,
+		NoteSeq:     msg.StreamSeq,
+		Stub:        fmt.Sprintf("passes a private %s to %s", stubWord, to),
 	}
 	stubPayload, _ := json.Marshal(stubPL)
 	stub := types.Event{
 		EventID:   types.ActionEventID(d.ActionID, "stub"),
 		StreamID:  types.StreamPublic,
-		EventType: types.EventPrivateNoteStub,
+		EventType: stubType,
 		Actor:     d.AgentID,
 		CreatedAt: time.Now().UTC(),
 		Payload:   stubPayload,
@@ -856,7 +878,11 @@ func (h *Hub) ApplyChangeState(ctx context.Context, agent, key string, value jso
 		TriggerEvents: causedBy,
 		Action:        types.Action{Action: types.ActionChangeState, Key: key, Value: value},
 	}
-	return h.applyChangeStateLocked(ctx, d)
+	ev, err := h.applyChangeStateLocked(ctx, d)
+	if err == nil {
+		h.metrics.recordAction(types.ActionChangeState, "")
+	}
+	return ev, err
 }
 
 // applyChangeStateLocked performs the serialized state write. Caller must

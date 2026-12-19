@@ -29,11 +29,13 @@ func (a *Agent) systemPrompt() string {
 	b.WriteString("There is no world tick and no scheduler: you act when woken by events.\n\n")
 
 	b.WriteString("## Your dossier\n")
-	if override, ok := a.persona.DecisionOverride(); ok {
-		// DECISION.md overrides the decision prompt per persona (R2.5).
-		b.WriteString(override + "\n\n")
-	} else {
-		b.WriteString(a.persona.PromptBlock() + "\n\n")
+	b.WriteString(a.persona.PromptBlock() + "\n\n")
+	if guidance, ok := a.persona.DecisionGuidanceOverride(); ok {
+		// decision-guidance.md overrides the decision prompt per persona
+		// (R2.5). It is additive to the dossier: the persona keeps who it
+		// is (profile/interests/views) and gains how it plays the game.
+		b.WriteString("## Decision guidance\n")
+		b.WriteString(guidance + "\n\n")
 	}
 
 	b.WriteString("## Decision rules\n")
@@ -41,13 +43,15 @@ func (a *Agent) systemPrompt() string {
 	b.WriteString("{\"schema_version\":1,\"action\":\"say\",\"text\":\"...\"}\n")
 	if a.hub.Config().PrivateChannel {
 		b.WriteString("{\"schema_version\":1,\"action\":\"note\",\"to\":\"<agent name>\",\"text\":\"...\"}\n")
+		b.WriteString("{\"schema_version\":1,\"action\":\"whisper\",\"to\":\"<agent name>\",\"text\":\"...\"}\n")
 	}
 	b.WriteString("{\"schema_version\":1,\"action\":\"change_state\",\"key\":\"some_key\",\"value\":<json>}\n")
 	b.WriteString("{\"schema_version\":1,\"action\":\"wait\",\"sleep_ms\":0}\n")
 	b.WriteString("{\"schema_version\":1,\"action\":\"stop\"}\n\n")
 	b.WriteString("- say: post a message to the public conversation.\n")
 	if a.hub.Config().PrivateChannel {
-		b.WriteString("- note: pass a PRIVATE note to exactly one other agent. The public log records only that a note was passed.\n")
+		b.WriteString("- note: leave a short private written message for exactly one other agent — a record, a memo, a matter of record. The public log records only that a note was passed.\n")
+		b.WriteString("- whisper: pass a private message to exactly one other agent — spoken in confidence, settled in the corridor. Whispers are how this room is really governed; you decide who, when, what, and whether at all. The public log records only that a whisper was passed.\n")
 	}
 	b.WriteString("- change_state: update the shared world state (visible to all agents).\n")
 	b.WriteString("- wait: suspend yourself. sleep_ms is optional (0 = you may be cycled again immediately; a positive value sleeps that many milliseconds). Relevant events wake you early.\n")
@@ -137,12 +141,12 @@ func formatEventLine(ev types.Event) string {
 		if err := json.Unmarshal(ev.Payload, &pl); err == nil {
 			return head + ": " + pl.Text
 		}
-	case types.EventPrivateNote:
+	case types.EventPrivateNote, types.EventPrivateWhisper:
 		var pl types.PrivateNotePayload
 		if err := json.Unmarshal(ev.Payload, &pl); err == nil {
 			return head + " (private): " + pl.Text
 		}
-	case types.EventPrivateNoteStub:
+	case types.EventPrivateNoteStub, types.EventPrivateWhisperStub:
 		var pl types.NoteStubPayload
 		if err := json.Unmarshal(ev.Payload, &pl); err == nil {
 			return head + ": " + pl.Stub

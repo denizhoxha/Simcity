@@ -59,18 +59,21 @@ func sanitizePathComponent(s string) string {
 type EventType string
 
 const (
-	EventMessage         EventType = "message"           // public say
-	EventPrivateNote     EventType = "private_note"      // whisper, private stream only
-	EventPrivateNoteStub EventType = "private_note_stub" // public stub (R5.2)
-	EventStateChange     EventType = "state_change"      // world-state mutation (R3.11)
-	EventIntervention    EventType = "intervention"      // external injection (R4.5)
-	EventLifecycle       EventType = "lifecycle"         // session/agent lifecycle (R2.8/R2.9)
+	EventMessage            EventType = "message"              // public say
+	EventPrivateNote        EventType = "private_note"         // note action, private stream only
+	EventPrivateNoteStub    EventType = "private_note_stub"    // public stub (R5.2)
+	EventPrivateWhisper     EventType = "private_whisper"      // whisper action, private stream only
+	EventPrivateWhisperStub EventType = "private_whisper_stub" // public stub (R5.2)
+	EventStateChange        EventType = "state_change"         // world-state mutation (R3.11)
+	EventIntervention       EventType = "intervention"         // external injection (R4.5)
+	EventLifecycle          EventType = "lifecycle"            // session/agent lifecycle (R2.8/R2.9)
 )
 
 // KnownEventType reports whether t is a recognized event type.
 func KnownEventType(t EventType) bool {
 	switch t {
 	case EventMessage, EventPrivateNote, EventPrivateNoteStub,
+		EventPrivateWhisper, EventPrivateWhisperStub,
 		EventStateChange, EventIntervention, EventLifecycle:
 		return true
 	}

@@ -30,7 +30,7 @@ func RenderTranscriptLine(ev types.Event) (string, bool) {
 			return fmt.Sprintf("- [%d] %s %s: <undecodable>", ev.StreamSeq, ts, ev.Actor), true
 		}
 		return fmt.Sprintf("- [%d] %s %s: %s", ev.StreamSeq, ts, ev.Actor, pl.Text), true
-	case types.EventPrivateNoteStub:
+	case types.EventPrivateNoteStub, types.EventPrivateWhisperStub:
 		var pl types.NoteStubPayload
 		if err := json.Unmarshal(ev.Payload, &pl); err != nil {
 			return "", false
@@ -77,7 +77,7 @@ func (h *Hub) updateProjections(ev types.Event) {
 			appendLine(transcriptPath, line)
 		}
 	}
-	if types.IsPrivate(ev.StreamID) && ev.EventType == types.EventPrivateNote {
+	if types.IsPrivate(ev.StreamID) && isPrivateMessageEvent(ev.EventType) {
 		var pl types.PrivateNotePayload
 		if err := json.Unmarshal(ev.Payload, &pl); err == nil {
 			recv, _ := types.PrivateRecipient(ev.StreamID)

@@ -12,6 +12,7 @@ type ActionType string
 const (
 	ActionSay         ActionType = "say"
 	ActionNote        ActionType = "note"
+	ActionWhisper     ActionType = "whisper"
 	ActionChangeState ActionType = "change_state"
 	ActionWait        ActionType = "wait"
 	ActionStop        ActionType = "stop"
@@ -21,14 +22,15 @@ const (
 //
 //	{"schema_version":1,"action":"say","text":"..."}
 //	{"schema_version":1,"action":"note","to":"<agent>","text":"..."}
+//	{"schema_version":1,"action":"whisper","to":"<agent>","text":"..."}
 //	{"schema_version":1,"action":"change_state","key":"k","value":<any>}
 //	{"schema_version":1,"action":"wait","sleep_ms":0}
 //	{"schema_version":1,"action":"stop"}
 type Action struct {
 	SchemaVersion int             `json:"schema_version"`
 	Action        ActionType      `json:"action"`
-	Text          string          `json:"text,omitempty"`     // say, note
-	To            string          `json:"to,omitempty"`       // note
+	Text          string          `json:"text,omitempty"`     // say, note, whisper
+	To            string          `json:"to,omitempty"`       // note, whisper
 	Key           string          `json:"key,omitempty"`      // change_state
 	Value         json.RawMessage `json:"value,omitempty"`    // change_state
 	SleepMS       int64           `json:"sleep_ms,omitempty"` // wait (agent-controlled, SQ-02)
