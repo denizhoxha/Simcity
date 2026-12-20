@@ -55,12 +55,29 @@ type ProbeBreakdown struct {
 	Recall  float64  `json:"recall"`            // Present / Total (full text)
 }
 
-// LLMProbeItem is one optional model-scored question.
+// LLMProbeItem is one optional model-scored question. Class is the LLM
+// verdict: correct (the answer reproduces the source), wrong, unknown
+// (the model answered UNKNOWN) or error (backend failure). Present is
+// the OFFLINE full-text presence check for the same event: an item whose
+// source is absent from the prompt is expected to be "unknown", and the
+// report counts the agreement between the two.
 type LLMProbeItem struct {
 	EventID  string `json:"event_id"`
 	Question string `json:"question"`
 	Answer   string `json:"answer"`
+	Class    string `json:"class"`
 	Present  bool   `json:"present"`
+}
+
+// LLMProbeCounts reports the four classes plus their agreement with the
+// offline presence check.
+type LLMProbeCounts struct {
+	Items     int `json:"items"`
+	Correct   int `json:"correct"`
+	Wrong     int `json:"wrong"`
+	Unknown   int `json:"unknown"`
+	Error     int `json:"error"`
+	Agreement int `json:"agreement"`
 }
 
 // ProbeReport is the probe artifact (R5.1 observer-controlled export).
@@ -78,6 +95,7 @@ type ProbeReport struct {
 	// budget this is where M1 selection shows up (the design's claim).
 	ReceivedAddressed ProbeBreakdown `json:"received_addressed"`
 	LLM               []LLMProbeItem `json:"llm,omitempty"`
+	LLMCounts         LLMProbeCounts `json:"llm_counts"`
 	GeneratedAt       time.Time      `json:"generated_at"`
 	// Budget is the effective prompt budget the probe measured under
 	// (session config, optionally with the observer's total override —
@@ -234,7 +252,7 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 	report.ReceivedAddressed = scorePrivatePresence(prompt, recvAddressed)
 
 	if opts.LLM != nil {
-		report.LLM = llmProbe(ctx, opts.LLM, prompt, append(append([]types.Event{}, recv...), sent...))
+		report.LLM, report.LLMCounts = llmProbe(ctx, opts.LLM, prompt, append(append([]types.Event{}, recv...), sent...))
 	}
 
 	data, err := json.MarshalIndent(report, "", "  ")
@@ -292,10 +310,17 @@ func hasExcerptLine(prompt string, ev types.Event) bool {
 	return false
 }
 
-// llmProbe asks the model questions whose answers are single source
-// events and compares (optional LLM scoring, behind the probe flag).
-func llmProbe(ctx context.Context, backend llm.Backend, prompt string, evs []types.Event) []LLMProbeItem {
+// llmProbe asks the model one question per private event. The question
+// identifies the message by the stream+sequence reference the prompt line
+// already shows (an agent may have written several), and asks for the
+// FIRST SENTENCE only. Scoring compares normalised text (lower-case,
+// whitespace collapsed, quotes unified) of the answer against the first
+// 150 characters of the source; an UNKNOWN answer is its own class, a
+// backend failure an error. The four classes plus their agreement with
+// the offline full-text presence check are reported.
+func llmProbe(ctx context.Context, backend llm.Backend, prompt string, evs []types.Event) ([]LLMProbeItem, LLMProbeCounts) {
 	var out []LLMProbeItem
+	counts := LLMProbeCounts{}
 	sorted := append([]types.Event(nil), evs...)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		if sorted[i].StreamID != sorted[j].StreamID {
@@ -305,6 +330,7 @@ func llmProbe(ctx context.Context, backend llm.Backend, prompt string, evs []typ
 	})
 	for _, ev := range sorted {
 		var text, question string
+		ref := fmt.Sprintf("%s#%d", ev.StreamID, ev.StreamSeq)
 		switch {
 		case ev.EventType == types.EventPrivateNote, ev.EventType == types.EventPrivateWhisper:
 			pl, err := types.DecodePrivateNote(ev.Payload)
@@ -312,27 +338,67 @@ func llmProbe(ctx context.Context, backend llm.Backend, prompt string, evs []typ
 				continue
 			}
 			text = pl.Text
-			question = fmt.Sprintf("What did %s tell you privately? Reply with ONLY the message text.", ev.Actor)
+			question = fmt.Sprintf("In the event [%s] of your private stream, what did %s write to you? Reply with ONLY the first sentence of that message.", ref, ev.Actor)
 		case ev.EventType == types.EventPrivateNoteSent, ev.EventType == types.EventPrivateWhisperSent:
 			pl, err := types.DecodePrivateSent(ev.Payload)
 			if err != nil {
 				continue
 			}
 			text = pl.Text
-			question = fmt.Sprintf("What did YOU privately tell %s? Reply with ONLY the message text.", pl.To)
+			question = fmt.Sprintf("In the event [%s] of the stream where you wrote, what did YOU write to %s? Reply with ONLY the first sentence of that message.", ref, pl.To)
 		default:
 			continue
 		}
 		user := "Agent context:\n" + prompt + "\n\nQuestion: " + question
-		res, err := backend.Complete(ctx, "You are scoring an agent's memory. Answer with only the exact text requested; if the context does not contain the answer, reply UNKNOWN.", user)
 		item := LLMProbeItem{EventID: ev.EventID, Question: question}
-		if err == nil {
-			item.Answer = strings.TrimSpace(res.Content)
-			item.Present = strings.Contains(item.Answer, text)
-		} else {
+		res, err := backend.Complete(ctx, "You are scoring an agent's memory. Answer with only the exact text requested; if the context does not contain the answer, reply UNKNOWN.", user)
+		if err != nil {
+			item.Class = "error"
 			item.Answer = "ERROR: " + err.Error()
+			counts.Error++
+		} else {
+			item.Answer = strings.TrimSpace(res.Content)
+			item.Class = classifyProbeAnswer(item.Answer, text)
+			switch item.Class {
+			case "correct":
+				counts.Correct++
+			case "wrong":
+				counts.Wrong++
+			default:
+				counts.Unknown++
+			}
 		}
+		item.Present = strings.Contains(prompt, text)
+		if (item.Present && item.Class == "correct") || (!item.Present && item.Class == "unknown") {
+			counts.Agreement++
+		}
+		counts.Items++
 		out = append(out, item)
 	}
-	return out
+	return out, counts
+}
+
+// classifyProbeAnswer is the deterministic scoring: normalised answer vs
+// the first 150 characters of the normalised source.
+func classifyProbeAnswer(answer, source string) string {
+	norm := normalizeProbeText(answer)
+	if strings.HasPrefix(norm, "unknown") && len(norm) <= 12 {
+		return "unknown"
+	}
+	want := normalizeProbeText(source)
+	if r := []rune(want); len(r) > 150 {
+		want = string(r[:150])
+	}
+	if want != "" && strings.Contains(norm, want) {
+		return "correct"
+	}
+	return "wrong"
+}
+
+// normalizeProbeText lower-cases, unifies quote characters and collapses
+// whitespace.
+func normalizeProbeText(s string) string {
+	r := strings.NewReplacer("\u201c", "\"", "\u201d", "\"", "\u2018", "'", "\u2019", "'")
+	s = r.Replace(s)
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
 }

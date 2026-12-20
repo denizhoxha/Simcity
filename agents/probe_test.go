@@ -3,6 +3,7 @@ package agents_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -127,17 +128,17 @@ func TestRecallProbeDeterministic(t *testing.T) {
 	}
 }
 
-// Optional LLM scoring (behind the flag): a question whose answer is one
-// source event, compared against the source text.
+// Optional LLM scoring (behind the flag): the question identifies the
+// message by its stream+seq reference and asks for the first sentence;
+// the class is the deterministic verdict.
 func TestRecallProbeLLMScoring(t *testing.T) {
 	dir, sessionID := probeFixture(t)
 	ctx := context.Background()
 	personas := personas("Ada", "Bo")
 
-	// Correct answer for the received whisper, wrong for the sent note: the
-	// scripted model answers by question marker.
+	// Correct answer for the received whisper, UNKNOWN for the sent note.
 	good := llm.NewScripted(llm.Config{},
-		llm.ScriptedResponse{MatchOn: "What did Ada tell you privately?", Content: "probe-secret-alpha"},
+		llm.ScriptedResponse{MatchOn: "what did Ada write to you?", Content: "probe-secret-alpha"},
 		llm.ScriptedResponse{Content: "UNKNOWN"},
 	)
 	rep, err := agents.RunProbe(ctx, agents.ProbeOptions{
@@ -155,17 +156,24 @@ func TestRecallProbeLLMScoring(t *testing.T) {
 	for _, item := range rep.LLM {
 		switch {
 		case strings.Contains(item.EventID, "whisper-Bo"):
-			alphaOK = item.Present
+			alphaOK = item.Class == "correct" && item.Present
 		case strings.Contains(item.EventID, "note-sent-Ada"):
-			betaOK = !item.Present
+			betaOK = item.Class == "unknown"
 		}
 	}
 	if !alphaOK || !betaOK {
-		t.Fatalf("LLM scoring wrong: alpha present=%v, beta absent=%v: %+v", alphaOK, betaOK, rep.LLM)
+		t.Fatalf("LLM scoring wrong: %+v", rep.LLM)
+	}
+	c := rep.LLMCounts
+	if c.Items != 2 || c.Correct != 1 || c.Unknown != 1 || c.Wrong != 0 || c.Error != 0 || c.Agreement != 1 {
+		t.Fatalf("counts = %+v, want items 2, correct 1, unknown 1, agreement 1 (the correct item's source is present)", c)
 	}
 
-	// Wrong answer: nothing present.
-	bad := llm.NewScripted(llm.Config{}, llm.ScriptedResponse{Content: "UNKNOWN"})
+	// Wrong answer: nothing correct.
+	bad := llm.NewScripted(llm.Config{},
+		llm.ScriptedResponse{Content: "UNKNOWN"},
+		llm.ScriptedResponse{Content: "UNKNOWN"},
+	)
 	rep2, err := agents.RunProbe(ctx, agents.ProbeOptions{
 		DataDir: dir, SessionID: sessionID, Personas: personas,
 		Agent: "Bo", LLM: bad,
@@ -174,8 +182,107 @@ func TestRecallProbeLLMScoring(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, item := range rep2.LLM {
-		if item.Present {
-			t.Fatalf("LLM scoring matched on UNKNOWN: %+v", item)
+		if item.Class != "unknown" {
+			t.Fatalf("scoring matched on UNKNOWN: %+v", item)
+		}
+	}
+}
+
+// failingLLM always errors: every item is class "error".
+type failingLLM struct{}
+
+func (failingLLM) Complete(ctx context.Context, sys, user string) (*llm.Result, error) {
+	return nil, fmt.Errorf("backend down")
+}
+func (failingLLM) Capabilities() llm.Capabilities { return llm.Capabilities{UsageReporting: true} }
+func (failingLLM) Config() llm.Config             { return llm.Config{Model: "fail", Temperature: 0.3} }
+
+// Two messages from the SAME sender get DIFFERENT questions: the question
+// carries the stream+seq reference the prompt line shows, so a repeat
+// sender is unambiguous (issue #4).
+func TestRecallProbeLLMQuestionsIdentifyMessage(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	hub, _, err := world.BootstrapSession(ctx, world.BootstrapOptions{
+		DataDir: dir, Topic: "repeat sender", Agents: []string{"Ada", "Bo"},
+		PrivateChannel: true,
+	}, queue.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply := func(agent string, action types.Action) {
+		t.Helper()
+		d := types.Decision{
+			DecisionID: types.NewDecisionID(), ActionID: types.NewActionID(),
+			SessionID: hub.SessionID(), AgentID: agent, Action: action,
+			Stage: types.StageDecisionPersisted,
+		}
+		if _, err := hub.ApplyDecision(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply("Ada", types.Action{SchemaVersion: 1, Action: types.ActionNote, To: "Bo", Text: "first private line from Ada"})
+	apply("Ada", types.Action{SchemaVersion: 1, Action: types.ActionNote, To: "Bo", Text: "second private line from Ada"})
+
+	var questions []string
+	rec := &recordingLLM{answer: "first private line from Ada", questions: &questions}
+	rep, err := agents.RunProbe(ctx, agents.ProbeOptions{
+		DataDir: dir, SessionID: hub.SessionID(), Personas: personas("Ada", "Bo"),
+		Agent: "Bo", LLM: rec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(questions) != 2 || questions[0] == questions[1] {
+		t.Fatalf("questions not distinguished: %v", questions)
+	}
+	// Each question names the stream reference.
+	for i, item := range rep.LLM {
+		_ = item
+		if !strings.Contains(questions[i], "private stream") {
+			t.Fatalf("question %d lacks the stream reference: %q", i, questions[i])
+		}
+	}
+	if rep.LLMCounts.Items != 2 || rep.LLMCounts.Correct != 1 || rep.LLMCounts.Wrong != 1 {
+		t.Fatalf("counts = %+v, want 1 correct + 1 wrong (the scripted answer covers the first line only)", rep.LLMCounts)
+	}
+}
+
+// recordingLLM records every question and always answers the same text.
+type recordingLLM struct {
+	answer    string
+	questions *[]string
+}
+
+func (r *recordingLLM) Complete(ctx context.Context, sys, user string) (*llm.Result, error) {
+	if i := strings.LastIndex(user, "Question: "); i >= 0 {
+		*r.questions = append(*r.questions, user[i+len("Question: "):])
+	}
+	return &llm.Result{Content: r.answer, Model: "rec"}, nil
+}
+func (r *recordingLLM) Capabilities() llm.Capabilities { return llm.Capabilities{UsageReporting: true} }
+func (r *recordingLLM) Config() llm.Config             { return llm.Config{Model: "rec", Temperature: 0.3} }
+
+// The four classes are counted and their agreement with the offline
+// presence check reported (issue #4).
+func TestRecallProbeLLMClasses(t *testing.T) {
+	dir, sessionID := probeFixture(t)
+	ctx := context.Background()
+
+	// Backend error -> error class.
+	rep, err := agents.RunProbe(ctx, agents.ProbeOptions{
+		DataDir: dir, SessionID: sessionID, Personas: personas("Ada", "Bo"),
+		Agent: "Bo", LLM: failingLLM{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.LLMCounts.Error != 2 || rep.LLMCounts.Items != 2 {
+		t.Fatalf("counts = %+v, want 2 errors", rep.LLMCounts)
+	}
+	for _, item := range rep.LLM {
+		if item.Class != "error" || !strings.HasPrefix(item.Answer, "ERROR:") {
+			t.Fatalf("item = %+v, want an error class", item)
 		}
 	}
 }
