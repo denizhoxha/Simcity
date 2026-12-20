@@ -52,6 +52,13 @@ type Metrics struct {
 	endPassSkippedBudget int
 	endPassFailed        int
 	endPassTimeout       int
+
+	// Carryover path counters (issue #8): which path produced each
+	// session-end carryover entry, and how many entries a prompt render
+	// had to leave out.
+	carryoverDistilled     int
+	carryoverFallback      int
+	carryoverRenderOmitted int
 }
 
 // MetricsSnapshot is a point-in-time metrics report (R5.6).
@@ -99,6 +106,10 @@ type MetricsSnapshot struct {
 	EndPassSkippedBudget int `json:"end_pass_skipped_budget"`
 	EndPassFailed        int `json:"end_pass_failed"`
 	EndPassTimeout       int `json:"end_pass_timeout"`
+	// Carryover paths (issue #8): additive to the R5.6 schema.
+	CarryoverDistilled     int `json:"carryover_distilled"`
+	CarryoverFallback      int `json:"carryover_fallback"`
+	CarryoverRenderOmitted int `json:"carryover_render_omitted"`
 }
 
 func (m *Metrics) recordCommit() {
@@ -221,6 +232,26 @@ func (m *Metrics) recordEndPass(outcome string) {
 	m.mu.Unlock()
 }
 
+// recordCarryoverPath counts which path produced a session-end carryover
+// entry (issue #8).
+func (m *Metrics) recordCarryoverPath(distilled bool) {
+	m.mu.Lock()
+	if distilled {
+		m.carryoverDistilled++
+	} else {
+		m.carryoverFallback++
+	}
+	m.mu.Unlock()
+}
+
+// recordCarryoverOmitted counts carryover entries a prompt render had to
+// leave out of the section (issue #8).
+func (m *Metrics) recordCarryoverOmitted(n int) {
+	m.mu.Lock()
+	m.carryoverRenderOmitted += n
+	m.mu.Unlock()
+}
+
 // recordAction counts one successfully applied action (M5: private-channel
 // visibility in metrics without manual decision counting). recipient is
 // only set for the private actions (note/whisper); it is empty otherwise.
@@ -326,5 +357,8 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		EndPassSkippedBudget:     m.endPassSkippedBudget,
 		EndPassFailed:            m.endPassFailed,
 		EndPassTimeout:           m.endPassTimeout,
+		CarryoverDistilled:       m.carryoverDistilled,
+		CarryoverFallback:        m.carryoverFallback,
+		CarryoverRenderOmitted:   m.carryoverRenderOmitted,
 	}
 }

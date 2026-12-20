@@ -169,3 +169,12 @@ func (h *Hub) RecordCarryoverAppended(n int) { h.metrics.recordCarryoverAppended
 // RecordEndPassOutcome counts one session-end-pass outcome per agent
 // (issue #3): every outcome is visible in the metrics.
 func (h *Hub) RecordEndPassOutcome(outcome string) { h.metrics.recordEndPass(outcome) }
+
+// RecordCarryoverPath counts which path produced a session-end carryover
+// entry (issue #8): true = distilled with a model call, false = fallback
+// copy of the newest current note.
+func (h *Hub) RecordCarryoverPath(distilled bool) { h.metrics.recordCarryoverPath(distilled) }
+
+// RecordCarryoverOmitted counts carryover entries a prompt render left
+// out of the section (issue #8).
+func (h *Hub) RecordCarryoverOmitted(n int) { h.metrics.recordCarryoverOmitted(n) }

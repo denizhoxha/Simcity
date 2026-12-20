@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"corridor/types"
 	"corridor/world"
@@ -215,11 +216,6 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	privateBudget := int(pb.PrivateShare * float64(remainder))
 	publicBudget := int(pb.PublicShare * float64(remainder))
 	notesBudget := int(pb.NotesShare * float64(remainder))
-	carryoverBudget := int(pb.CarryoverShare * float64(remainder))
-	if carryoverBudget > pb.CarryoverCap && pb.CarryoverCap > 0 {
-		carryoverBudget = pb.CarryoverCap
-	}
-	_ = carryoverBudget // M4 (STEP 6) renders the carryover digest here
 
 	// --- public conversation (budget-driven; M1 selection on overflow) ----
 	var b strings.Builder
@@ -264,13 +260,17 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 
 	// --- carryover memory (design v2 M4, opt-in): the agent's OWN
 	//     cross-session entries, rendered with the inferred label within
-	//     its budget share AND a hard 500-token cap. Rendered only when
-	//     the session opted in and there is something to carry; only the
-	//     owning agent reads its file (R2.7, R5.1).
+	//     its budget share AND the configured carryover_cap (issue #8).
+	//     Rendered only when the session opted in and there is something
+	//     to carry; only the owning agent reads its file (R2.7, R5.1).
 	if a.hub.CarryoverEnabled() {
 		cb := int(pb.CarryoverShare * float64(remainder))
-		if cb > CarryoverCapTokens {
-			cb = CarryoverCapTokens
+		capTokens := pb.CarryoverCap
+		if capTokens <= 0 {
+			capTokens = DefaultCarryoverCapTokens
+		}
+		if cb > capTokens {
+			cb = capTokens
 		}
 		a.renderCarryover(&b, ctx, cb)
 	}
@@ -289,13 +289,19 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	return b.String()
 }
 
-// CarryoverCapTokens is the hard cap on the carryover section (design v2
-// section 5: carryover share 10%, cap 500 tokens).
-const CarryoverCapTokens = 500
+// DefaultCarryoverCapTokens is the fallback hard cap on the carryover
+// section when a session config has no carryover_cap (design v2 section
+// 5: carryover share 10%, cap 500 tokens). Issue #8: the render honours
+// the CONFIGURED cap, and entries render newest first.
+const DefaultCarryoverCapTokens = 500
 
 // renderCarryover renders the agent's own cross-session carryover memory.
 // Nothing is rendered when the feature is off or the file is empty; the
-// section is bounded by min(share, 500 tokens), skip-don't-truncate.
+// section is bounded by min(share, configured cap). Entries render NEWEST
+// FIRST (issue #8) so the most recent session survives the cap; the
+// newest entry is never skipped — it is truncated to the remaining
+// budget at a word boundary. Entries left out are counted in the metrics
+// and noted in the section.
 func (a *Agent) renderCarryover(b *strings.Builder, ctx context.Context, budget int) {
 	entries, err := a.hub.ListCarryover(ctx, a.id)
 	if err != nil || len(entries) == 0 {
@@ -305,24 +311,57 @@ func (a *Agent) renderCarryover(b *strings.Builder, ctx context.Context, budget 
 	used := 0
 	rendered := 0
 	omitted := 0
-	for _, e := range entries {
+	for i := len(entries) - 1; i >= 0; i-- { // newest first (issue #8)
+		e := entries[i]
 		line := labelLine(types.OriginInferred, fmt.Sprintf("- [%s] %s (carryover %s)", e.Kind, e.Summary, e.MemoryID))
 		toks := EstimateTokens(line)
-		if used+toks > budget {
-			omitted++
+		if used+toks <= budget {
+			used += toks
+			b.WriteString(line + "\n")
+			rendered++
 			continue
 		}
-		used += toks
-		b.WriteString(line + "\n")
-		rendered++
+		// The newest entry is never skipped: cut it to the remaining
+		// budget at a word boundary (issue #8). Earlier entries that do
+		// not fit are left out and counted.
+		if rendered == 0 {
+			overhead := EstimateTokens(labelLine(types.OriginInferred, fmt.Sprintf("- [%s]  (carryover %s)", e.Kind, e.MemoryID)))
+			if room := budget - used - overhead - 1; room > 8 { // 1 token slack for the ellipsis
+				cut := cutSummaryToRunes(e.Summary, room*4-4)
+				cutLine := labelLine(types.OriginInferred, fmt.Sprintf("- [%s] %s (carryover %s)", e.Kind, cut, e.MemoryID))
+				if cutToks := EstimateTokens(cutLine); cutToks > 0 && used+cutToks <= budget {
+					used += cutToks
+					b.WriteString(cutLine + "\n")
+					rendered++
+					continue
+				}
+			}
+		}
+		omitted++
 	}
 	if rendered == 0 {
 		b.WriteString("(no carryover fits the current budget share)\n")
 	}
 	if omitted > 0 {
 		fmt.Fprintf(b, "(%d carryover entries are outside the current budget share)\n", omitted)
+		if a.hub != nil {
+			a.hub.RecordCarryoverOmitted(omitted)
+		}
 	}
 	b.WriteByte('\n')
+}
+
+// cutSummaryToRunes cuts s to at most n runes at a word boundary and
+// marks the cut with an ellipsis.
+func cutSummaryToRunes(s string, n int) string {
+	if n < 8 || utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	r := []rune(s)[:n]
+	if i := lastSpaceIndex(r); i > n/2 {
+		r = r[:i]
+	}
+	return strings.TrimRight(string(r), " ,;:.") + " […]"
 }
 
 // renderNotes renders the agent's own consolidated memory (design v2

@@ -20,6 +20,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"corridor/llm"
 	"corridor/queue"
@@ -88,8 +89,10 @@ type RunnerConfig struct {
 
 	// EndPassReserve sizes the session-end consolidation reserve (issue
 	// #3, extension of R5.6): nil = automatic (one call per agent when a
-	// MaxLLMCalls budget is set), 0 = off, N = reserve N calls. Only the
-	// end pass may use the reserve; the total never exceeds MaxLLMCalls.
+	// MaxLLMCalls budget is set, two per agent when carryover is enabled
+	// for consolidation + carryover distillation — issue #8), 0 = off,
+	// N = reserve N calls. Only the end pass may use the reserve; the
+	// total never exceeds MaxLLMCalls.
 	EndPassReserve *int
 	// EndPassTimeout bounds ONE agent's session-end consolidation pass
 	// (issue #3); a timeout is counted and does not block the other
@@ -190,7 +193,15 @@ func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 	if cfg.EndPassReserve != nil {
 		hub.SetEndPassReserve(*cfg.EndPassReserve)
 	} else if cfg.Budgets.MaxLLMCalls > 0 {
-		hub.SetEndPassReserve(len(names))
+		// Two calls per agent when carryover is on: one for the end-pass
+		// consolidation and one for the carryover distillation (issue
+		// #8). hub.CarryoverEnabled() reads the durable session config,
+		// so a resume gets the right reserve too.
+		reserve := len(names)
+		if hub.CarryoverEnabled() {
+			reserve *= 2
+		}
+		hub.SetEndPassReserve(reserve)
 	}
 
 	// Startup diagnostics (R6.4).
@@ -385,7 +396,14 @@ func (r *Runner) runEndConsolidation(ctx context.Context) {
 		r.hub.RecordEndPassOutcome(outcome)
 		log.Printf("corridor: session %s end pass %s: %s", r.hub.SessionID(), a.id, outcome)
 		if r.hub.CarryoverEnabled() {
-			if err := r.writeCarryover(ctx, a); err != nil {
+			// The carryover write is bounded in its own window and never
+			// skipped by the consolidation outcome (issue #3/#8): the
+			// distillation uses the end-pass reserve; refusal, failure or
+			// timeout falls back to the newest current note.
+			carryCtx, cancel := context.WithTimeout(ctx, r.cfg.EndPassTimeout)
+			err := r.writeCarryover(carryCtx, a)
+			cancel()
+			if err != nil {
 				r.hub.RecordProcessError()
 			}
 		}
@@ -410,40 +428,60 @@ func (r *Runner) runAgentEndPass(ctx context.Context, a *Agent) string {
 	return outcome.String()
 }
 
-// writeCarryover distills the agent's newest current (non-superseded)
-// memory entry into one cross-session carryover record (design v2 M4):
-// kind "lesson", origin inferred, provenance the source entry's raw
-// event IDs. No memory entry -> nothing to carry over.
+// writeCarryover writes ONE carryover entry per agent covering the whole
+// session (design v2 M4, issue #8): a distillation call over the agent's
+// current notes when it is affordable, otherwise the newest current note
+// as fallback — cut to the length cap only if it was written before the
+// cap existed. Existing carryover files are only appended to, never
+// rewritten. No memory entry -> nothing to carry over.
 func (r *Runner) writeCarryover(ctx context.Context, a *Agent) error {
-	entries, err := r.hub.ListMemories(ctx, a.id)
+	current, _, err := a.currentNotes(ctx)
 	if err != nil {
 		return err
 	}
-	superseded := map[string]bool{}
-	for _, e := range entries {
-		if e.Supersedes != "" {
-			superseded[e.Supersedes] = true
-		}
-	}
-	var src *types.MemoryEntry
-	for i := len(entries) - 1; i >= 0; i-- {
-		if !superseded[entries[i].MemoryID] {
-			src = &entries[i]
-			break
-		}
-	}
-	if src == nil {
+	if len(current) == 0 {
 		return nil
 	}
-	return r.hub.AppendCarryover(ctx, a.id, types.CarryoverEntry{
+	if entry, outcome, derr := a.distillCarryover(ctx); derr == nil && outcome == carryoverDistilled {
+		if aerr := r.hub.AppendCarryover(ctx, a.id, entry); aerr != nil {
+			return aerr
+		}
+		r.hub.RecordCarryoverPath(true)
+		log.Printf("corridor: session %s carryover %s: distilled", r.hub.SessionID(), a.id)
+		return nil
+	}
+	// Fallback: the newest current note (current[] is newest-first).
+	src := current[0]
+	summary := src.Summary
+	if n := utf8.RuneCountInString(summary); n > MaxNoteSummaryChars {
+		// Legacy note written before the cap existed: cut it so the
+		// entry can render at the carryover cap (issue #8).
+		summary = cutSummaryToRunes(summary, MaxNoteSummaryChars-4)
+	}
+	if err := r.hub.AppendCarryover(ctx, a.id, types.CarryoverEntry{
 		MemoryID:   types.NewMemoryID(),
 		SessionID:  r.hub.SessionID(),
 		Kind:       types.CarryoverLesson,
 		Origin:     types.OriginInferred,
-		Summary:    src.Summary,
+		Summary:    summary,
 		Provenance: src.Provenance,
 		CreatedAt:  time.Now().UTC(),
-	})
+	}); err != nil {
+		return err
+	}
+	r.hub.RecordCarryoverPath(false)
+	log.Printf("corridor: session %s carryover %s: fallback (newest note)", r.hub.SessionID(), a.id)
+	return nil
+}
+
+// lastSpaceIndex returns the index of the last space in r, or -1.
+func lastSpaceIndex(r []rune) int {
+	for i := len(r) - 1; i >= 0; i-- {
+		if r[i] == ' ' {
+			return i
+		}
+	}
+	return -1
 }
 
 // finalizeSession marks the session terminal (R2.8) — AFTER the metrics

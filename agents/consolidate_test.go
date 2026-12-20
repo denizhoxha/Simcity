@@ -55,6 +55,25 @@ type consolFake struct {
 	prevEventIDs []string // event IDs of the previous pass's request
 	prevNoteIDs  []string // note IDs of the previous pass's request
 	dbg          []string
+
+	// Deterministic ordering gate: gateCh closes when this fake answers
+	// its FIRST consolidation request; gateOn, when set, blocks this
+	// fake's decisions after the first until that channel closes. Tests
+	// use it to order "agent A consolidates" before "agent B keeps
+	// talking", so end-pass windows are non-empty deterministically.
+	gateCh   chan struct{}
+	gateOnce sync.Once
+	gateOn   chan struct{}
+
+	// Carryover distillation (issue #8).
+	// distillCalls counts the carryover-distillation requests answered.
+	// distillJunk answers garbage, forcing the fallback path.
+	// distillSummary overrides the distilled summary (defaults to the
+	// note summary) so tests can tell distilled from fallback entries.
+	distillCalls   int
+	distillJunk    bool
+	distillLong    bool   // answers an over-long summary (validation failure)
+	distillSummary string // distilled summary override
 }
 
 const (
@@ -67,8 +86,59 @@ const (
 func (f *consolFake) Complete(ctx context.Context, system, user string) (*llm.Result, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if strings.Contains(user, agents.CarryoverMarker) {
+		f.distillCalls++
+		// Note lines look like: - note mem_x (events: evt_a, evt_b): summary
+		var events, noteSummaries []string
+		for _, line := range strings.Split(user, "\n") {
+			i := strings.Index(line, "(events: ")
+			if i < 0 {
+				continue
+			}
+			rest := line[i+len("(events: "):]
+			j := strings.Index(rest, ")")
+			if j <= 0 {
+				continue
+			}
+			events = append(events, strings.Split(rest[:j], ", ")...)
+			if k := strings.Index(rest[j:], "): "); k >= 0 {
+				noteSummaries = append(noteSummaries, rest[j+k+len("): "):])
+			}
+		}
+		content := ""
+		switch {
+		case f.distillJunk:
+			content = "definitely not json"
+		default:
+			summary := f.summary
+			if summary == "" && len(noteSummaries) > 0 {
+				summary = noteSummaries[0]
+			}
+			if f.distillSummary != "" {
+				summary = f.distillSummary
+			}
+			if f.distillLong {
+				summary = strings.Repeat("long ", 150) // 750 chars > the cap
+			}
+			prov := []string{}
+			if len(events) > 0 {
+				prov = append(prov, events[0])
+			}
+			b, _ := json.Marshal(struct {
+				Summary    string   `json:"summary"`
+				Provenance []string `json:"provenance"`
+			}{Summary: summary, Provenance: prov})
+			content = string(b)
+		}
+		return &llm.Result{Content: content, Usage: llm.Usage{InputTokens: len(user) / 4, OutputTokens: len(content) / 4}, Latency: time.Millisecond, Model: "fake"}, nil
+	}
 	if strings.Contains(user, agents.ConsolidationMarker) {
 		f.consCalls++
+		f.gateOnce.Do(func() {
+			if f.gateCh != nil {
+				close(f.gateCh)
+			}
+		})
 		f.inputChars += len(user)
 		var ids []string
 		var noteIDs []string
@@ -139,6 +209,15 @@ func (f *consolFake) Complete(ctx context.Context, system, user string) (*llm.Re
 			content = string(b)
 		}
 		return &llm.Result{Content: content, Usage: llm.Usage{InputTokens: len(user) / 4, OutputTokens: len(content) / 4}, Latency: time.Millisecond, Model: "fake"}, nil
+	}
+	if f.gateOn != nil && f.dseq > 0 {
+		// Order decisions after the first behind the other agent's first
+		// consolidation (test gate); never deadlock: honour ctx.
+		select {
+		case <-f.gateOn:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	if f.dseq >= len(f.decisions) {
 		return nil, llm.WrapFatal(fmt.Errorf("consolFake: decision responses exhausted"))
@@ -497,8 +576,15 @@ func TestConsolidationSupersessionReachable(t *testing.T) {
 		decisions:       []string{sayAction("alpha"), waitAction(60000), waitAction(60000), waitAction(60000)},
 		numberedSummary: true,
 		supFirstCurrent: true,
+		gateCh:          make(chan struct{}),
 	}
-	bo := &consolFake{decisions: []string{sayAction("ack"), sayAction("second"), stopAction()}}
+	// Bo keeps talking only after Ada's first consolidation, so the
+	// second consolidation always has a non-empty window (deterministic
+	// under -race): the end pass or a later cycle both supersede.
+	bo := &consolFake{
+		decisions: []string{sayAction("ack"), sayAction("second"), stopAction()},
+		gateOn:    ada.gateCh,
+	}
 	r := newConsolRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, pb, nil)
 	if err := runWithTimeout(t, r, 30*time.Second); err != nil {
 		t.Fatalf("Run: %v", err)
