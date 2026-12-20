@@ -59,6 +59,18 @@ type Metrics struct {
 	carryoverDistilled     int
 	carryoverFallback      int
 	carryoverRenderOmitted int
+
+	// Goal-based ending counters (amendment A-09): recorded when the
+	// goal is reached and while closing turns run.
+	goalReached          bool
+	goalReachedStateSeq  int64
+	goalEndorsers        []string
+	goalKeyValue         string
+	llmCallsAtGoal       int
+	eventsAtGoal         int64
+	goalBestEndorsements int
+	closingTurnsRun      int
+	closingTurnsSkipped  int
 }
 
 // MetricsSnapshot is a point-in-time metrics report (R5.6).
@@ -249,6 +261,44 @@ func (m *Metrics) recordCarryoverPath(distilled bool) {
 func (m *Metrics) recordCarryoverOmitted(n int) {
 	m.mu.Lock()
 	m.carryoverRenderOmitted += n
+	m.mu.Unlock()
+}
+
+// recordGoalBest tracks the most endorsers seen for the current goal
+// value (the "goal not reached" progress figure, amendment A-09).
+func (m *Metrics) recordGoalBest(n int) {
+	m.mu.Lock()
+	if n > m.goalBestEndorsements {
+		m.goalBestEndorsements = n
+	}
+	m.mu.Unlock()
+}
+
+// recordGoalReached records the goal_reached position: the anchoring
+// state sequence, the endorsers, and the budget position at the goal
+// (amendment A-09).
+func (m *Metrics) recordGoalReached(stateSeq int64, endorsers []string, llmCalls int, events int64, key, value string) {
+	m.mu.Lock()
+	m.goalReached = true
+	m.goalReachedStateSeq = stateSeq
+	m.goalEndorsers = append([]string(nil), endorsers...)
+	m.goalKeyValue = key + " = " + value
+	m.llmCallsAtGoal = llmCalls
+	m.eventsAtGoal = events
+	m.mu.Unlock()
+}
+
+// recordClosingTurnRun counts one closing-turn decision cycle that ran.
+func (m *Metrics) recordClosingTurnRun() {
+	m.mu.Lock()
+	m.closingTurnsRun++
+	m.mu.Unlock()
+}
+
+// recordClosingTurnSkipped counts one closing turn a budget refused.
+func (m *Metrics) recordClosingTurnSkipped() {
+	m.mu.Lock()
+	m.closingTurnsSkipped++
 	m.mu.Unlock()
 }
 

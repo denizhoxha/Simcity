@@ -807,7 +807,7 @@ func (a *Agent) newEventEntries(s promptSections) []newEventEntry {
 			if isEcho(a.id, ev) {
 				continue // R3.10: echoes of own writes are distinguished by event identity
 			}
-			if ev.EventType == types.EventLifecycle {
+			if ev.EventType == types.EventLifecycle || types.IsGoalEventType(ev.EventType) {
 				continue // control plane, not conversation
 			}
 			if line := formatEventLine(ev); line != "" {

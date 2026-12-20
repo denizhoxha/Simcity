@@ -237,6 +237,15 @@ type Hub struct {
 	endPassReserve int // LLM calls reserved for the session-end pass (issue #3)
 	sessionDone    bool
 	endReason      string
+
+	// Goal-based ending state (amendment A-09). All fields under h.mu.
+	goalReached       bool              // goal_reached committed
+	goalHoldingSince  int64             // commit counter when the hold started; 0 = not holding
+	goalHoldCommits   int               // public/state commits since the hold started
+	goalClosing       bool              // closing turns active: change_state is rejected
+	goalEndReason     string            // the ready-made goal end reason
+	goalBestEndorsers int               // most endorsers seen for the current value
+	goalReachedCh     chan GoalProgress // reached-goal notification (buffered 1)
 }
 
 func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storage.Store, records storage.Records, q queue.Queue) (*Hub, error) {
@@ -244,19 +253,20 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 		return nil, err
 	}
 	h := &Hub{
-		cfg:         cfg,
-		store:       store,
-		records:     records,
-		dataRec:     asDataRecords(store),
-		q:           q,
-		dataDir:     dataDir,
-		streamSeq:   map[types.StreamID]int64{},
-		eventSeq:    map[string]int64{},
-		eventCommit: map[string]int64{},
-		state:       map[string]stateEntry{},
-		applied:     map[string]struct{}{},
-		agentState:  map[string]types.AgentState{},
-		wakeAt:      map[string]time.Time{},
+		cfg:           cfg,
+		store:         store,
+		records:       records,
+		dataRec:       asDataRecords(store),
+		q:             q,
+		dataDir:       dataDir,
+		streamSeq:     map[types.StreamID]int64{},
+		eventSeq:      map[string]int64{},
+		eventCommit:   map[string]int64{},
+		state:         map[string]stateEntry{},
+		applied:       map[string]struct{}{},
+		agentState:    map[string]types.AgentState{},
+		wakeAt:        map[string]time.Time{},
+		goalReachedCh: make(chan GoalProgress, 1),
 	}
 	// Rebuild stream counters and identity indexes from durable events
 	// (R3.12 startup reconciliation; also covers crash recovery, R6.1).
@@ -279,6 +289,45 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 			h.eventSeq[ev.EventID] = o.Seq
 			if o.Seq >= next {
 				next = o.Seq + 1
+			}
+			// World-state index rebuild (R3.12): the current value of
+			// every key comes from its latest committed state event, so a
+			// resumed session sees the same observable world — and goal
+			// evaluation on replay reaches the same result (amendment
+			// A-09: evaluation depends only on committed state events).
+			if ev.EventType == types.EventStateChange {
+				var pl types.StateChangePayload
+				if err := json.Unmarshal(ev.Payload, &pl); err == nil {
+					h.commitCounter++
+					h.state[pl.Key] = stateEntry{Value: pl.Value, Seq: o.Seq, CommitSeq: h.commitCounter, Writer: ev.Actor, UpdatedAt: ev.CreatedAt}
+				}
+			}
+			// Durable goal lifecycle events (amendment A-09): a recorded
+			// goal_reached means the ending sequence already started —
+			// resume completes it without a second event (R3.6), and a
+			// recorded goal_lost clears any in-memory hold.
+			if types.IsGoalEventType(ev.EventType) && cfg.Goal != nil {
+				var gpl types.GoalEventPayload
+				if err := json.Unmarshal(ev.Payload, &gpl); err == nil {
+					switch ev.EventType {
+					case types.EventGoalReached:
+						h.goalReached = true
+						value := string(gpl.Value)
+						if c, ok := types.CanonicalJSON(gpl.Value); ok {
+							value = string(c)
+						}
+						h.goalEndReason = fmt.Sprintf("goal: %s = %s endorsed by %d", gpl.Key, value, len(gpl.Endorsers))
+						if cfg.Goal.ClosingTurns > 0 {
+							h.goalClosing = true
+						}
+					case types.EventGoalLost:
+						h.goalHoldingSince = 0
+						h.goalHoldCommits = 0
+					case types.EventGoalHolding:
+						// A pending hold does not survive a restart as a
+						// counter; the resume evaluation treats it as passed.
+					}
+				}
 			}
 			if types.IsPrivate(stream) && isPrivateMessageEvent(ev.EventType) {
 				var pl types.PrivateNotePayload
@@ -317,6 +366,14 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 				}
 			}
 		}
+	}
+	// Resume evaluation (amendment A-09): if the stored goal already
+	// holds — including the crash window between goal_reached and
+	// COMPLETED — the durable goal_reached event is (re-)committed
+	// idempotently through its deterministic event ID, and a pending
+	// hold counts as passed. The session then ends on the goal.
+	if cfg.Goal != nil {
+		h.evaluateGoalLocked(ctx, nil)
 	}
 	return h, nil
 }
@@ -465,6 +522,14 @@ func (h *Hub) commitLocked(ctx context.Context, ev types.Event, reason queue.Rea
 	h.updateProjections(ev)
 
 	h.dispatchWakesLocked(ev, reason)
+
+	// Goal evaluation runs after the commit, inside this serialized
+	// path (R3.11): it sees a consistent snapshot and may commit the
+	// durable goal events with the same lock held.
+	if ev.EventType != types.EventLifecycle && !types.IsGoalEventType(ev.EventType) {
+		evt := ev
+		h.evaluateGoalLocked(ctx, &evt)
+	}
 	return ev, false, nil
 }
 

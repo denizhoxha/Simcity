@@ -178,3 +178,11 @@ func (h *Hub) RecordCarryoverPath(distilled bool) { h.metrics.recordCarryoverPat
 // RecordCarryoverOmitted counts carryover entries a prompt render left
 // out of the section (issue #8).
 func (h *Hub) RecordCarryoverOmitted(n int) { h.metrics.recordCarryoverOmitted(n) }
+
+// RecordClosingTurnRun counts one goal closing-turn decision cycle that
+// ran (amendment A-09).
+func (h *Hub) RecordClosingTurnRun() { h.metrics.recordClosingTurnRun() }
+
+// RecordClosingTurnSkipped counts one closing turn a budget refused
+// (amendment A-09).
+func (h *Hub) RecordClosingTurnSkipped() { h.metrics.recordClosingTurnSkipped() }
