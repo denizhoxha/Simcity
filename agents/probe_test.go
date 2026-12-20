@@ -272,3 +272,60 @@ func itoaStr(n int) string {
 	}
 	return string(b)
 }
+
+// TestRecallProbeAddressedByNameFirstOrLast proves the probe's addressed
+// classes match an agent by ANY name token, not just the full name.
+// Realistic corridor dialogue addresses agents by a single name
+// ("Christian —"), which the full-name-only matcher scored 0/0.
+func TestRecallProbeAddressedByNameFirstOrLast(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	hub, _, err := world.BootstrapSession(ctx, world.BootstrapOptions{
+		DataDir: dir, Topic: "addressed fixture", Agents: []string{"Christian Stocker", "Andreas Babler"},
+		PrivateChannel: true,
+	}, queue.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply := func(agent string, action types.Action) {
+		t.Helper()
+		d := types.Decision{
+			DecisionID: types.NewDecisionID(), ActionID: types.NewActionID(),
+			SessionID: hub.SessionID(), AgentID: agent, Action: action,
+			Stage: types.StageDecisionPersisted,
+		}
+		if _, err := hub.ApplyDecision(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Babler whispers to Stocker, addressing him by FIRST name only.
+	apply("Andreas Babler", types.Action{SchemaVersion: 1, Action: types.ActionWhisper, To: "Christian Stocker", Text: "Christian — the ÖVP will not accept that in public."})
+	// A public message addressing Stocker by LAST name only.
+	apply("Andreas Babler", types.Action{SchemaVersion: 1, Action: types.ActionSay, Text: "Stocker should weigh the consequences."})
+	// An unrelated private note that names Stocker by no token.
+	apply("Andreas Babler", types.Action{SchemaVersion: 1, Action: types.ActionNote, To: "Christian Stocker", Text: "the weather in Vienna is grey"})
+
+	personas := personas("Christian Stocker", "Andreas Babler")
+	report, err := agents.RunProbe(ctx, agents.ProbeOptions{
+		DataDir: dir, SessionID: hub.SessionID(), Personas: personas, Agent: "Christian Stocker",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The received whisper (first-name address) is the only received message
+	// naming Stocker; the unaddressed note is excluded from the subset.
+	if report.ReceivedAddressed.Total != 1 {
+		t.Fatalf("received addressed = %+v, want 1 (first-name address must count)", report.ReceivedAddressed)
+	}
+	if report.ReceivedAddressed.Recall != 1.0 {
+		t.Fatalf("received addressed recall = %+v, want 1.0", report.ReceivedAddressed)
+	}
+	// The public message addressed by last name counts as addressed.
+	if report.PublicAddressed.Total != 1 {
+		t.Fatalf("public addressed = %+v, want 1 (last-name address must count)", report.PublicAddressed)
+	}
+	// The full received set still holds both private messages.
+	if report.Received.Total != 2 {
+		t.Fatalf("received total = %+v, want 2", report.Received)
+	}
+}

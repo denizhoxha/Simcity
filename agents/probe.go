@@ -194,7 +194,7 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 			continue
 		}
 		pl, err := types.DecodeMessage(ev.Payload)
-		if err != nil || !strings.Contains(pl.Text, opts.Agent) {
+		if err != nil || !namesAgent(pl.Text, opts.Agent) {
 			continue
 		}
 		addressed = append(addressed, ev)
@@ -206,7 +206,7 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 	var recvAddressed []types.Event
 	for _, ev := range recv {
 		pl, err := types.DecodePrivateNote(ev.Payload)
-		if err != nil || !strings.Contains(pl.Text, opts.Agent) {
+		if err != nil || !namesAgent(pl.Text, opts.Agent) {
 			continue
 		}
 		recvAddressed = append(recvAddressed, ev)
@@ -230,6 +230,61 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 
 func sanitizePathComponent(s string) string {
 	return strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(s)
+}
+
+// namesAgent reports whether text mentions the agent by name: either the
+// full persona name, or any whitespace-separated token of it (a first or
+// last name) appearing as a standalone word. Corridor dialogue typically
+// addresses agents by a single name ("Andreas —"), so matching only the
+// full name would score a realistic session 0/0 on the addressed classes.
+func namesAgent(text, agentName string) bool {
+	if agentName == "" || text == "" {
+		return false
+	}
+	if strings.Contains(text, agentName) {
+		return true
+	}
+	for _, tok := range strings.Fields(agentName) {
+		if wordContains(text, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// wordContains reports whether text contains tok as a standalone word:
+// every occurrence must be bounded by the start/end of text or a
+// non-name byte, so a name embedded inside a longer word does not match.
+func wordContains(text, tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for offset := 0; ; {
+		rel := strings.Index(text[offset:], tok)
+		if rel < 0 {
+			return false
+		}
+		i := offset + rel
+		j := i + len(tok)
+		leftOK := i == 0 || !isNameByte(text[i-1])
+		rightOK := j == len(text) || !isNameByte(text[j])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = i + 1
+	}
+}
+
+// isNameByte reports whether b can be part of a name word (ASCII letter,
+// digit, hyphen or apostrophe); anything else is a word boundary.
+func isNameByte(b byte) bool {
+	switch {
+	case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9':
+		return true
+	case b == '-' || b == '\'':
+		return true
+	}
+	return false
 }
 
 // scorePrivatePresence checks, for each event, whether its text is
