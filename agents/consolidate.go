@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -248,31 +249,46 @@ func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (Consolid
 	model := a.backend.Config().Model
 	temperature := a.backend.Config().Temperature
 	var lastErrs []string
-	// The session-end pass makes ONE attempt per step: repair
-	// retries would eat the small reserve other agents still need; an
-	// invalid answer is counted and the fallback path is used instead.
+	var lastFault error
+	// In-cycle consolidation repairs with the bounded repair loop. The
+	// session-end pass makes ONE attempt plus at most one repair, and
+	// only for the two fault kinds a repair can fix: a provenance
+	// citation outside the window and an over-long summary. Other
+	// invalid answers fail the step at once.
 	maxAttempts := a.cfg.MaxRepairAttempts + 1
 	if endPass {
-		maxAttempts = 1
+		maxAttempts = 2
 	}
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		var berr error
-		if endPass {
-			berr = h.BeginEndPassCall()
-		} else {
+		switch {
+		case !endPass:
 			berr = h.BeginLLMCall()
+		case attempt == 2:
+			berr = h.BeginEndPassRepairCall()
+		default:
+			berr = h.BeginEndPassCall()
 		}
 		if berr != nil {
 			var be *world.ErrBudgetExceeded
 			if errors.As(berr, &be) {
+				if endPass && attempt == 2 {
+					// A refused repair: the step counts as failed.
+					a.consolidationErrorRecord(ctx, "repair call refused: "+be.Reason)
+					return ConsolidationFailed, nil
+				}
 				return ConsolidationBudgetBlocked, nil // visible, never silent
 			}
 			return ConsolidationFailed, berr
 		}
 		msg := user
 		if attempt > 1 {
-			msg = user + "\n\nYour previous answer was invalid: " + strings.Join(lastErrs, "; ") +
-				"\nRespond with exactly one valid JSON object."
+			if endPass {
+				msg = user + repairMessage(lastFault, windowIDs)
+			} else {
+				msg = user + "\n\nYour previous answer was invalid: " + strings.Join(lastErrs, "; ") +
+					"\nRespond with exactly one valid JSON object."
+			}
 		}
 		start := time.Now()
 		res, cerr := a.backend.Complete(ctx, sys, msg)
@@ -285,7 +301,14 @@ func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (Consolid
 		if verr != nil {
 			h.RecordValidationRetry()
 			lastErrs = append(lastErrs, verr.Error())
+			lastFault = verr
+			if endPass && attempt == 1 && !repairableFault(verr) {
+				break // the one repair is only for the two fixable kinds
+			}
 			continue
+		}
+		if endPass && attempt == 2 {
+			h.RecordEndPassRepaired()
 		}
 		entry.MemoryID = types.NewMemoryID()
 		entry.Origin = types.OriginInferred
@@ -316,11 +339,67 @@ func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (Consolid
 	return ConsolidationFailed, nil
 }
 
+// summaryTooLongError: the answer's summary exceeds the character cap.
+// It carries the summary that was sent so a repair can ask for a
+// shorter version of the same text instead of a fresh one.
+type summaryTooLongError struct {
+	Length  int
+	Limit   int
+	Summary string
+}
+
+func (e *summaryTooLongError) Error() string {
+	return fmt.Sprintf("summary is %d characters, limit is %d", e.Length, e.Limit)
+}
+
+// provenanceWindowError: the answer cites event IDs outside the allowed
+// set. It carries the offending IDs so a repair can name them and list
+// what may be cited instead.
+type provenanceWindowError struct {
+	IDs []string
+}
+
+func (e *provenanceWindowError) Error() string {
+	return fmt.Sprintf("provenance cites event IDs outside the allowed window: %s", strings.Join(e.IDs, ", "))
+}
+
+// repairableFault reports whether the session-end pass may spend its
+// one repair attempt on this answer fault.
+func repairableFault(err error) bool {
+	switch err.(type) {
+	case *summaryTooLongError, *provenanceWindowError:
+		return true
+	}
+	return false
+}
+
+// repairMessage renders the repair instruction for one fault kind, naming
+// the problem concretely: the allowed event IDs, or the character limit
+// and the length that was sent (with the summary to shorten).
+func repairMessage(fault error, allowed map[string]bool) string {
+	switch f := fault.(type) {
+	case *summaryTooLongError:
+		return fmt.Sprintf("\n\nYour summary is %d characters; the limit is %d. "+
+			"Respond with exactly one JSON object: a version of this same summary shortened to at most %d characters, keeping its meaning and the same provenance.\nYour summary: %s", f.Length, f.Limit, f.Limit, f.Summary)
+	case *provenanceWindowError:
+		ids := make([]string, 0, len(allowed))
+		for id := range allowed {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		return fmt.Sprintf("\n\nYour answer cited event IDs that are not allowed: %s. "+
+			"Cite only these event IDs: %s.\nRespond with exactly one JSON object and nothing else.", strings.Join(f.IDs, ", "), strings.Join(ids, ", "))
+	}
+	return ""
+}
+
 // parseConsolidation validates the model's answer deterministically:
 // non-empty summary within the length cap; provenance a non-empty list of
 // event IDs from the CURRENT window (plus events cited by a superseded
 // note); never another memory; supersedes (if given) one of the agent's
-// own current, non-superseded notes.
+// own current, non-superseded notes. The two faults a session-end
+// repair can fix are returned as *summaryTooLongError (with the summary
+// that was sent) and *provenanceWindowError (with the offending IDs).
 func parseConsolidation(content string, windowIDs map[string]bool, currentNotes map[string][]string, maxSummaryChars int) (types.MemoryEntry, error) {
 	var entry types.MemoryEntry
 	s := strings.TrimSpace(content)
@@ -341,7 +420,10 @@ func parseConsolidation(content string, windowIDs map[string]bool, currentNotes 
 		return entry, errors.New("summary is empty")
 	}
 	if n := utf8.RuneCountInString(strings.TrimSpace(resp.Summary)); n > maxSummaryChars {
-		return entry, fmt.Errorf("summary is %d characters, limit is %d", n, maxSummaryChars)
+		// The answer is kept with the error: the repair asks for a
+		// shorter version of this same summary.
+		entry.Summary = strings.TrimSpace(resp.Summary)
+		return entry, &summaryTooLongError{Length: n, Limit: maxSummaryChars, Summary: entry.Summary}
 	}
 	if len(resp.Provenance) == 0 {
 		return entry, errors.New("provenance is empty")
@@ -363,13 +445,17 @@ func parseConsolidation(content string, windowIDs map[string]bool, currentNotes 
 			allowed[id] = true
 		}
 	}
+	var outside []string
 	for _, id := range resp.Provenance {
 		if strings.HasPrefix(id, "mem_") || currentNotes[id] != nil {
 			return entry, fmt.Errorf("provenance %q cites another memory (never allowed)", id)
 		}
 		if !allowed[id] {
-			return entry, fmt.Errorf("provenance %q is not an event in the current window", id)
+			outside = append(outside, id)
 		}
+	}
+	if len(outside) > 0 {
+		return entry, &provenanceWindowError{IDs: outside}
 	}
 	entry.Summary = strings.TrimSpace(resp.Summary)
 	entry.Provenance = append([]string{}, resp.Provenance...)

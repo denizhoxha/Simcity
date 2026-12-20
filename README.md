@@ -98,12 +98,16 @@ message length drives recall more than any weight.
 session caps; all default to 0 (unlimited). When a call cap is set, part of
 it is reserved for the session-end pass: one call per agent, two with
 carryover on (the default), never more than a quarter of the cap. The startup log states
-the reserve and what remains for decision calls. End-pass calls make one
-attempt each; an invalid answer is counted, not retried. Agents the reserve
+the reserve and what remains for decision calls. Each end-pass step makes one attempt,
+plus one repair attempt when the answer cites an event outside the allowed window or
+exceeds the summary length cap; the repair message names the problem concretely and the
+repair uses the reserve if any is left, else the regular budget, else the step counts as
+failed. Agents the reserve
 cannot serve are counted as skipped. A session that ends on the token, cost
 or wall-clock cap gets no end pass. Every outcome is visible in
 `metrics.json` (`end_pass_ran`, `end_pass_nothing_to_do`,
-`end_pass_skipped_budget`, `end_pass_failed`, `end_pass_timeout`).
+`end_pass_skipped_budget`, `end_pass_failed`, `end_pass_timeout`,
+`end_pass_repaired`).
 
 An **offline recall probe** (observer-run, not part of a session) scores how
 much relevant private history a prompt actually retains, before and after the

@@ -75,12 +75,15 @@ func (a *Agent) currentNotes(ctx context.Context) ([]types.MemoryEntry, map[stri
 	return current, superseded, nil
 }
 
-// distillCarryover runs the ONE distillation call over the agent's
-// current notes. The input is bounded by ConsolidateMaxInput tokens;
+// distillCarryover runs the distillation call over the agent's current
+// notes, with one repair attempt for the two faults a repair can fix
+// (a provenance citation outside the allowed set, an over-long summary).
+// The input is bounded by ConsolidateMaxInput tokens;
 // validation: non-empty summary within MaxNoteSummaryChars, provenance a
 // non-empty list of event IDs cited by the notes it used (never a note
-// ID). The call uses the end-pass reserve (BeginEndPassCall) and is
-// refused — never fatal — when a budget says no.
+// ID). The call uses the end-pass reserve (BeginEndPassCall) and the
+// repair the repair budget (BeginEndPassRepairCall); both are refused —
+// never fatal — when a budget says no.
 func (a *Agent) distillCarryover(ctx context.Context) (types.CarryoverEntry, carryoverOutcome, error) {
 	h := a.hub
 	current, _, err := a.currentNotes(ctx)
@@ -121,33 +124,62 @@ func (a *Agent) distillCarryover(ctx context.Context) (types.CarryoverEntry, car
 		"Respond with EXACTLY one JSON object: {\"summary\":\"...\",\"provenance\":[\"evt_...\"]}."
 	user := input.String() + "\nDistil these notes into one carryover lesson. Respond with exactly one JSON object and nothing else."
 
-	if err := h.BeginEndPassCall(); err != nil {
-		var be *world.ErrBudgetExceeded
-		if errors.As(err, &be) {
-			return types.CarryoverEntry{}, carryoverRefused, nil
+	var lastFault error
+	for attempt := 1; attempt <= 2; attempt++ {
+		var berr error
+		if attempt == 1 {
+			berr = h.BeginEndPassCall()
+		} else {
+			berr = h.BeginEndPassRepairCall()
 		}
-		return types.CarryoverEntry{}, carryoverCallFailed, err
+		if berr != nil {
+			var be *world.ErrBudgetExceeded
+			if errors.As(berr, &be) {
+				if attempt == 1 {
+					return types.CarryoverEntry{}, carryoverRefused, nil
+				}
+				// A refused repair: the step counts as failed and the
+				// caller falls back to the newest note.
+				return types.CarryoverEntry{}, carryoverCallFailed, nil
+			}
+			return types.CarryoverEntry{}, carryoverCallFailed, berr
+		}
+		msg := user
+		if attempt == 2 {
+			msg = user + repairMessage(lastFault, allowed)
+		}
+		res, cerr := a.backend.Complete(ctx, sys, msg)
+		if cerr != nil {
+			return types.CarryoverEntry{}, carryoverCallFailed, nil
+		}
+		entry, verr := parseCarryoverDistillation(res.Content, allowed, MaxNoteSummaryChars)
+		if verr != nil {
+			h.RecordValidationRetry()
+			if attempt == 1 && repairableFault(verr) {
+				lastFault = verr
+				continue // the one repair attempt
+			}
+			return types.CarryoverEntry{}, carryoverCallFailed, nil
+		}
+		if attempt == 2 {
+			h.RecordEndPassRepaired()
+		}
+		entry.MemoryID = types.NewMemoryID()
+		entry.SessionID = h.SessionID()
+		entry.Kind = types.CarryoverLesson
+		entry.Origin = types.OriginInferred
+		entry.CreatedAt = time.Now().UTC()
+		return entry, carryoverDistilled, nil
 	}
-	res, cerr := a.backend.Complete(ctx, sys, user)
-	if cerr != nil {
-		return types.CarryoverEntry{}, carryoverCallFailed, nil
-	}
-	entry, verr := parseCarryoverDistillation(res.Content, allowed, MaxNoteSummaryChars)
-	if verr != nil {
-		return types.CarryoverEntry{}, carryoverCallFailed, nil
-	}
-	entry.MemoryID = types.NewMemoryID()
-	entry.SessionID = h.SessionID()
-	entry.Kind = types.CarryoverLesson
-	entry.Origin = types.OriginInferred
-	entry.CreatedAt = time.Now().UTC()
-	return entry, carryoverDistilled, nil
+	return types.CarryoverEntry{}, carryoverCallFailed, nil
 }
 
 // parseCarryoverDistillation validates the distillation answer
 // deterministically: non-empty summary within the cap; provenance a
 // non-empty list of events cited by the notes the call was given; never
-// a note ID.
+// a note ID. The two repairable faults are *summaryTooLongError (with
+// the summary that was sent) and *provenanceWindowError (with the
+// offending IDs).
 func parseCarryoverDistillation(content string, allowed map[string]bool, maxSummaryChars int) (types.CarryoverEntry, error) {
 	var out types.CarryoverEntry
 	s := strings.TrimSpace(content)
@@ -168,18 +200,23 @@ func parseCarryoverDistillation(content string, allowed map[string]bool, maxSumm
 		return out, errors.New("summary is empty")
 	}
 	if n := utf8.RuneCountInString(strings.TrimSpace(resp.Summary)); n > maxSummaryChars {
-		return out, fmt.Errorf("summary is %d characters, limit is %d", n, maxSummaryChars)
+		out.Summary = strings.TrimSpace(resp.Summary)
+		return out, &summaryTooLongError{Length: n, Limit: maxSummaryChars, Summary: out.Summary}
 	}
 	if len(resp.Provenance) == 0 {
 		return out, errors.New("provenance is empty")
 	}
+	var outside []string
 	for _, id := range resp.Provenance {
 		if strings.HasPrefix(id, "mem_") {
 			return out, fmt.Errorf("provenance %q cites another memory (never allowed)", id)
 		}
 		if !allowed[id] {
-			return out, fmt.Errorf("provenance %q is not an event cited by the notes given", id)
+			outside = append(outside, id)
 		}
+	}
+	if len(outside) > 0 {
+		return out, &provenanceWindowError{IDs: outside}
 	}
 	out.Summary = strings.TrimSpace(resp.Summary)
 	out.Provenance = append([]string{}, resp.Provenance...)
