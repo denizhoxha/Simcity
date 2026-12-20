@@ -588,6 +588,7 @@ func (h *Hub) dispatchWakesLocked(ev types.Event, reason queue.Reason) {
 		h.q.Mark(queue.WakeSignal{AgentID: a, Reason: reason})
 		h.wakeAt[a] = now
 	}
+	h.metrics.recordWakeSignals(len(targets))
 }
 
 func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
