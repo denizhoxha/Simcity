@@ -287,41 +287,44 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	publicDemand := demandOfCandidates(pubCands)
 	privateBudget, publicBudget, notesBudget, carryBudget := allocateBudgetShares(pb, remainder, privateDemand, publicDemand, demandNotes, carryShare, carryDemand)
 
-	// --- public conversation lines (budget-driven; M1 selection on
-	//     overflow; marked excerpts of the best non-fitting candidates are
-	//     issue #2). Lines go to their own buffer so the tail offer (gap
-	//     2) can append inside the section. ----------------------------------
-	var pubLines strings.Builder
-	selectedPublic, rankedPublic, _ := selectDetailed(a.id, pb, pubCands, trigSet, publicBudget)
-	pubKeep := eventSet(selectedPublic)
-	pubLine := map[string]bool{}
-	pubTokens := 0
-	for _, c := range pubCands {
-		if pubKeep[c.Event.EventID] {
-			pubLines.WriteString(labelLine(types.OriginWitnessed, c.Line) + "\n")
-			pubLine[c.Event.EventID] = true
-			pubTokens += EstimateTokens(c.Line)
+	// --- public conversation lines (budget-driven; coverage before depth,
+	//     gap 3: every public message that addresses the agent gets a line —
+	//     full text when it fits, a marked excerpt when it does not; other
+	//     candidates follow by score) ---------------------------------------
+	publicMustCover := func(ev types.Event) bool {
+		if ev.EventType != types.EventMessage {
+			return false
 		}
+		pl, err := types.DecodeMessage(ev.Payload)
+		return err == nil && namesAgent(pl.Text, a.id)
 	}
-	_, pubExcerptToks := renderExcerpts(&pubLines, rankedPublic, pubKeep, pubTokens, publicBudget, pubLine)
+	var pubLines strings.Builder
+	pubPlan := planSelection(a.id, pb, pubCands, trigSet, publicBudget, publicMustCover)
+	pubTokens, pubExcerptToks := renderPlanned(&pubLines, pubCands, pubPlan)
+	pubLine := map[string]bool{}
+	for id := range pubPlan.full {
+		pubLine[id] = true
+	}
+	for id := range pubPlan.excerpt {
+		pubLine[id] = true
+	}
 
 	// --- private exchange lines (design v2 M0/M1): the agent's OWN received
-	//     and sent private messages. Only this agent's streams are read (R2.7);
+	//     and sent private messages — ALL of them are must-cover (gap 3):
+	//     none may silently vanish. Only this agent's streams are read (R2.7);
 	//     a session created before the sender-copy stream existed simply has
 	//     no sent entries — not an error. ------------------------------------
+	privateMustCover := func(types.Event) bool { return true }
 	var privLines strings.Builder
-	selectedPriv, rankedPriv, _ := selectDetailed(a.id, pb, privCands, trigSet, privateBudget)
-	privKeep := eventSet(selectedPriv)
+	privPlan := planSelection(a.id, pb, privCands, trigSet, privateBudget, privateMustCover)
+	privTokens, privExcerptToks := renderPlanned(&privLines, privCands, privPlan)
 	privLine := map[string]bool{}
-	privTokens := 0
-	for _, c := range privCands {
-		if privKeep[c.Event.EventID] {
-			privLines.WriteString(labelLine(types.OriginWitnessed, c.Line) + "\n")
-			privLine[c.Event.EventID] = true
-			privTokens += EstimateTokens(c.Line)
-		}
+	for id := range privPlan.full {
+		privLine[id] = true
 	}
-	_, privExcerptToks := renderExcerpts(&privLines, rankedPriv, privKeep, privTokens, privateBudget, privLine)
+	for id := range privPlan.excerpt {
+		privLine[id] = true
+	}
 
 	// --- consolidated notes lines (design v2 M2): the agent's OWN memory
 	//     index, rendered with the inferred label within its budget share.
@@ -339,9 +342,9 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	var privTailFull, privTailExcerpt, pubTailFull, pubTailExcerpt, notesTailToks int
 	if pool > 0 {
 		var privE, privF int
-		pool, privE, privF = offerTail(&privLines, rankedPriv, privLine, pool)
+		pool, privE, privF = offerTail(&privLines, privPlan.ranking, privLine, pool)
 		var pubE, pubF int
-		pool, pubE, pubF = offerTail(&pubLines, rankedPublic, pubLine, pool)
+		pool, pubE, pubF = offerTail(&pubLines, pubPlan.ranking, pubLine, pool)
 		var added int
 		pool, added, notesTailToks = offerNoteTail(&notesLines, notesOmitted, pool)
 		notesTailAdded = added
@@ -419,7 +422,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		s.StatsOut.RetrievalSelected += len(pubLine)
 		s.StatsOut.OverflowTokens += privateDemand - privTokens
 		s.StatsOut.RetrievalCandidates += len(privCands)
-		s.StatsOut.RetrievalSelected += len(selectedPriv)
+		s.StatsOut.RetrievalSelected += len(privPlan.full)
 	}
 
 	// --- budget breakdown (gap 1): the exact numbers of THIS assembly, so
@@ -714,36 +717,27 @@ const ExcerptChars = 240
 // excerptMarker marks a rendered excerpt; the recall probe counts it.
 const excerptMarker = "[excerpt, full text omitted]"
 
-// renderExcerpts appends marked excerpts of the highest-ranked candidates
-// that did NOT fit as full text, within the section's remaining budget
-// (issue #2). Excerpts are capped at ExcerptChars, cut at a word
-// boundary, labelled witnessed like full-text lines. Full-text lines are
-// never replaced. Returns the number of excerpts rendered and the tokens
-// those excerpt lines consumed.
-func renderExcerpts(b *strings.Builder, ranked []retrievalCandidate, keep map[string]bool, used, budget int, marked map[string]bool) (int, int) {
-	n := 0
-	startUsed := used
-	for _, c := range ranked {
-		if keep[c.Event.EventID] {
-			continue
+// renderPlanned writes one section's lines in candidate order: full text
+// or marked excerpt, each candidate rendered exactly once (gap 3).
+// Returns the tokens the full-text lines and the excerpt lines consumed.
+func renderPlanned(b *strings.Builder, cands []retrievalCandidate, plan coveragePlan) (fullToks, excerptToks int) {
+	for _, c := range cands {
+		id := c.Event.EventID
+		switch {
+		case plan.full[id]:
+			b.WriteString(labelLine(types.OriginWitnessed, c.Line) + "\n")
+			fullToks += EstimateTokens(c.Line)
+		case plan.excerpt[id]:
+			line, ok := excerptLine(c.Event)
+			if !ok {
+				continue
+			}
+			labelled := labelLine(types.OriginWitnessed, line)
+			b.WriteString(labelled + "\n")
+			excerptToks += EstimateTokens(labelled)
 		}
-		line, ok := excerptLine(c.Event)
-		if !ok {
-			continue
-		}
-		labelled := labelLine(types.OriginWitnessed, line)
-		toks := EstimateTokens(labelled)
-		if used+toks > budget {
-			continue
-		}
-		b.WriteString(labelled + "\n")
-		used += toks
-		if marked != nil {
-			marked[c.Event.EventID] = true
-		}
-		n++
 	}
-	return n, used - startUsed
+	return fullToks, excerptToks
 }
 
 // excerptLine renders the marked-excerpt line for one event: the same

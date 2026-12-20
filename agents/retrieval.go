@@ -302,47 +302,20 @@ func selectDetailed(agent string, pb types.PromptBudgetConfig, cands []retrieval
 		}
 		return out, append([]retrievalCandidate{}, cands...), total
 	}
-	// Max seq per stream for sequence-distance recency.
-	maxSeq := map[types.StreamID]int64{}
-	for _, c := range cands {
-		if c.Event.StreamSeq > maxSeq[c.Event.StreamID] {
-			maxSeq[c.Event.StreamID] = c.Event.StreamSeq
-		}
-	}
-	type scored struct {
-		idx   int
-		score float64
-	}
-	scores := make([]scored, 0, len(cands))
-	for i, c := range cands {
-		s := pb.WRecency*recencyScore(c.Event.StreamSeq, maxSeq[c.Event.StreamID], pb.RecencyTau) +
-			pb.WRelevance*relevanceScore(eventTerms(c.Event), trigTerms) +
-			pb.WSalience*salienceScore(agent, c.Event)
-		scores = append(scores, scored{idx: i, score: s})
-	}
-	sort.SliceStable(scores, func(i, j int) bool {
-		if scores[i].score != scores[j].score {
-			return scores[i].score > scores[j].score
-		}
-		a, b := cands[scores[i].idx].Event, cands[scores[j].idx].Event
-		if a.StreamID != b.StreamID {
-			return a.StreamID < b.StreamID
-		}
-		return a.StreamSeq < b.StreamSeq
-	})
+	ranking := rankCandidates(agent, pb, cands, trigTerms)
 	picked := map[int]bool{}
 	used = 0
-	for _, s := range scores {
-		toks := EstimateTokens(cands[s.idx].Line)
+	for _, r := range ranking {
+		toks := EstimateTokens(cands[r.idx].Line)
 		if used+toks > budgetTokens {
 			continue // skip, do not truncate
 		}
 		used += toks
-		picked[s.idx] = true
+		picked[r.idx] = true
 	}
 	ranked = make([]retrievalCandidate, 0, len(cands))
-	for _, s := range scores {
-		ranked = append(ranked, cands[s.idx])
+	for _, r := range ranking {
+		ranked = append(ranked, cands[r.idx])
 	}
 	selected = make([]types.Event, 0, len(picked))
 	for i, c := range cands { // sequence order
@@ -351,4 +324,158 @@ func selectDetailed(agent string, pb types.PromptBudgetConfig, cands []retrieval
 		}
 	}
 	return selected, ranked, used
+}
+
+// rankedCandidate is one candidate with its retrieval score.
+type rankedCandidate struct {
+	idx   int
+	score float64
+}
+
+// rankCandidates scores every candidate and returns them in selection
+// order: score descending, ties broken by stream ID then sequence
+// (deterministic).
+func rankCandidates(agent string, pb types.PromptBudgetConfig, cands []retrievalCandidate, trigTerms map[string]struct{}) []rankedCandidate {
+	maxSeq := map[types.StreamID]int64{}
+	for _, c := range cands {
+		if c.Event.StreamSeq > maxSeq[c.Event.StreamID] {
+			maxSeq[c.Event.StreamID] = c.Event.StreamSeq
+		}
+	}
+	ranking := make([]rankedCandidate, 0, len(cands))
+	for i, c := range cands {
+		s := pb.WRecency*recencyScore(c.Event.StreamSeq, maxSeq[c.Event.StreamID], pb.RecencyTau) +
+			pb.WRelevance*relevanceScore(eventTerms(c.Event), trigTerms) +
+			pb.WSalience*salienceScore(agent, c.Event)
+		ranking = append(ranking, rankedCandidate{idx: i, score: s})
+	}
+	sort.SliceStable(ranking, func(i, j int) bool {
+		if ranking[i].score != ranking[j].score {
+			return ranking[i].score > ranking[j].score
+		}
+		a, b := cands[ranking[i].idx].Event, cands[ranking[j].idx].Event
+		if a.StreamID != b.StreamID {
+			return a.StreamID < b.StreamID
+		}
+		return a.StreamSeq < b.StreamSeq
+	})
+	return ranking
+}
+
+// coveragePlan is what one selection section renders (gap 3):
+// coverage FIRST — every must-cover candidate gets a line (excerpt unless
+// it is upgraded to full text), then depth follows with the rest of the
+// budget. Maps are keyed by event ID; the token counts are what the
+// rendered lines consume.
+type coveragePlan struct {
+	full        map[string]bool
+	excerpt     map[string]bool
+	excerptToks map[string]int
+	fullToks    int
+	excerptUsed int
+	// ranking holds the candidates in selection (score) order — the tail
+	// offer (gap 2) walks it, never the sequence order.
+	ranking []retrievalCandidate
+}
+
+// planSelection plans one section's rendering, coverage before depth
+// (gap 3), within budget tokens:
+//
+//   - If everything fits, everything renders as full text (unchanged).
+//   - Step A: every must-cover candidate gets a marked excerpt line,
+//     best score first, within the budget. When the must-cover excerpts
+//     alone exceed the budget they are taken by score and the rest are
+//     left out (counted as missing).
+//   - Step B: with the rest of the budget, candidates are upgraded from
+//     excerpt to full text by score, and other candidates are added as
+//     full text — the same score-ordered skip-don't-truncate greedy the
+//     selection has always used. An upgraded candidate is rendered once,
+//     as full text.
+//   - Step C: leftover goes to excerpts of the other candidates.
+//
+// mustCover reports which candidates may not silently vanish: the agent's
+// own private messages (all of them) and the public messages that address
+// the agent by name. Deterministic for the same inputs.
+func planSelection(agent string, pb types.PromptBudgetConfig, cands []retrievalCandidate, trigTerms map[string]struct{}, budget int, mustCover func(types.Event) bool) coveragePlan {
+	plan := coveragePlan{full: map[string]bool{}, excerpt: map[string]bool{}, excerptToks: map[string]int{}}
+	if len(cands) == 0 || budget <= 0 {
+		return plan
+	}
+	total := 0
+	for _, c := range cands {
+		total += EstimateTokens(c.Line)
+	}
+	if total <= budget {
+		for _, c := range cands {
+			plan.full[c.Event.EventID] = true
+			plan.fullToks += EstimateTokens(c.Line)
+		}
+		plan.ranking = append([]retrievalCandidate{}, cands...)
+		return plan
+	}
+	ranking := rankCandidates(agent, pb, cands, trigTerms)
+	plan.ranking = make([]retrievalCandidate, 0, len(cands))
+	for _, r := range ranking {
+		plan.ranking = append(plan.ranking, cands[r.idx])
+	}
+	excerptToksOf := func(c retrievalCandidate) (int, bool) {
+		line, ok := excerptLine(c.Event)
+		if !ok {
+			return 0, false
+		}
+		labelled := labelLine(types.OriginWitnessed, line)
+		return EstimateTokens(labelled), true
+	}
+	usedExcerpt, usedFull := 0, 0
+	// Step A: must-cover excerpts, best score first.
+	for _, r := range ranking {
+		c := cands[r.idx]
+		if plan.excerpt[c.Event.EventID] || !mustCover(c.Event) {
+			continue
+		}
+		toks, ok := excerptToksOf(c)
+		if !ok || usedExcerpt+usedFull+toks > budget {
+			continue // does not fit: the candidate stays missing (counted)
+		}
+		plan.excerpt[c.Event.EventID] = true
+		plan.excerptToks[c.Event.EventID] = toks
+		usedExcerpt += toks
+	}
+	// Step B: full text, score order, skip-don't-truncate; an upgraded
+	// candidate releases its excerpt line (rendered once, as full text).
+	for _, r := range ranking {
+		c := cands[r.idx]
+		if plan.full[c.Event.EventID] {
+			continue
+		}
+		ft := EstimateTokens(labelLine(types.OriginWitnessed, c.Line))
+		free := budget - usedExcerpt + plan.excerptToks[c.Event.EventID]
+		if usedFull+ft > free {
+			continue
+		}
+		if plan.excerpt[c.Event.EventID] {
+			usedExcerpt -= plan.excerptToks[c.Event.EventID]
+			delete(plan.excerpt, c.Event.EventID)
+			delete(plan.excerptToks, c.Event.EventID)
+		}
+		plan.full[c.Event.EventID] = true
+		usedFull += ft
+	}
+	plan.fullToks = usedFull
+	// Step C: leftover goes to excerpts of the other candidates.
+	for _, r := range ranking {
+		c := cands[r.idx]
+		if plan.full[c.Event.EventID] || plan.excerpt[c.Event.EventID] || mustCover(c.Event) {
+			continue
+		}
+		toks, ok := excerptToksOf(c)
+		if !ok || usedExcerpt+usedFull+toks > budget {
+			continue
+		}
+		plan.excerpt[c.Event.EventID] = true
+		plan.excerptToks[c.Event.EventID] = toks
+		usedExcerpt += toks
+	}
+	plan.excerptUsed = usedExcerpt
+	return plan
 }
