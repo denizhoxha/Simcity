@@ -603,3 +603,57 @@ func TestProbeBudgetBreakdown(t *testing.T) {
 		}
 	}
 }
+
+// Gap 5: agreement is judged against VISIBLE — full text OR an excerpt
+// whose text contains the scored first sentence. A first sentence read
+// correctly from an excerpt counts as agreement (the old full-text-only
+// figure stays under fulltext_agreement).
+func TestRecallProbeAgreementCountsExcerpts(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	hub, _, err := world.BootstrapSession(ctx, world.BootstrapOptions{
+		DataDir: dir, Topic: "excerpt agreement", Agents: []string{"Ada", "Bo"},
+		PrivateChannel: true,
+	}, queue.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("padding the message beyond the excerpt cut ", 300)
+	d := types.Decision{
+		DecisionID: types.NewDecisionID(), ActionID: types.NewActionID(),
+		SessionID: hub.SessionID(), AgentID: "Ada",
+		Action: types.Action{SchemaVersion: 1, Action: types.ActionWhisper, To: "Bo", Text: "Alpha line is settled. " + long},
+		Stage:  types.StageDecisionPersisted,
+	}
+	if _, err := hub.ApplyDecision(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	// The model answers the first sentence of the message, which the
+	// prompt carries only as a marked excerpt.
+	scripted := llm.NewScripted(llm.Config{},
+		llm.ScriptedResponse{Content: "Alpha line is settled."},
+	)
+	rep, err := agents.RunProbe(ctx, agents.ProbeOptions{
+		DataDir: dir, SessionID: hub.SessionID(), Personas: personas("Ada", "Bo"),
+		Agent: "Bo", LLM: scripted, TotalTokensOverride: 3000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Received.Excerpt != 1 {
+		t.Fatalf("received = %+v, want the whisper rendered as an excerpt", rep.Received)
+	}
+	if len(rep.LLM) != 1 {
+		t.Fatalf("LLM items = %d, want 1", len(rep.LLM))
+	}
+	c := rep.LLMCounts
+	if c.Items != 1 || c.Correct != 1 {
+		t.Fatalf("counts = %+v, want 1 correct item", c)
+	}
+	if c.Agreement != 1 {
+		t.Fatalf("agreement = %d, want 1 (the first sentence was read from the excerpt)", c.Agreement)
+	}
+	if c.FullTextAgreement != 0 {
+		t.Fatalf("fulltext_agreement = %d, want 0 (the full text is absent)", c.FullTextAgreement)
+	}
+}

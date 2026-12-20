@@ -72,12 +72,18 @@ type LLMProbeItem struct {
 // LLMProbeCounts reports the four classes plus their agreement with the
 // offline presence check.
 type LLMProbeCounts struct {
-	Items     int `json:"items"`
-	Correct   int `json:"correct"`
-	Wrong     int `json:"wrong"`
-	Unknown   int `json:"unknown"`
-	Error     int `json:"error"`
+	Items   int `json:"items"`
+	Correct int `json:"correct"`
+	Wrong   int `json:"wrong"`
+	Unknown int `json:"unknown"`
+	Error   int `json:"error"`
+	// Agreement compares the LLM verdict with VISIBLE: full text, or an
+	// excerpt whose text contains the scored first sentence (gap 5 — a
+	// first sentence correctly read from an excerpt is an agreement).
 	Agreement int `json:"agreement"`
+	// FullTextAgreement is the old figure: agreement with FULL-TEXT
+	// presence only (an excerpt read correctly counted as a disagreement).
+	FullTextAgreement int `json:"fulltext_agreement"`
 }
 
 // ProbeReport is the probe artifact (R5.1 observer-controlled export).
@@ -393,6 +399,12 @@ func llmProbe(ctx context.Context, backend llm.Backend, prompt string, evs []typ
 		}
 		item.Present = strings.Contains(prompt, text)
 		if (item.Present && item.Class == "correct") || (!item.Present && item.Class == "unknown") {
+			counts.FullTextAgreement++
+		}
+		// Gap 5: agreement is judged against VISIBLE — full text or an
+		// excerpt whose text contains the scored first sentence.
+		visible := item.Present || excerptVisible(prompt, ev, probeAnswerTarget(text))
+		if (visible && item.Class == "correct") || (!visible && item.Class == "unknown") {
 			counts.Agreement++
 		}
 		counts.Items++
@@ -401,14 +413,10 @@ func llmProbe(ctx context.Context, backend llm.Backend, prompt string, evs []typ
 	return out, counts
 }
 
-// classifyProbeAnswer is the deterministic scoring: normalised answer vs
-// the source's opening — the first sentence when it is short enough to
-// be what the question asked for, otherwise the first 150 characters.
-func classifyProbeAnswer(answer, source string) string {
-	norm := normalizeProbeText(answer)
-	if strings.HasPrefix(norm, "unknown") && len(norm) <= 12 {
-		return "unknown"
-	}
+// probeAnswerTarget is the deterministic scoring target of one source
+// message: the first sentence when it ends before character 150,
+// otherwise the first 150 characters — normalised.
+func probeAnswerTarget(source string) string {
 	want := normalizeProbeText(source)
 	if i := strings.Index(want, ". "); i >= 0 && i < 150 {
 		want = want[:i+1] // a first sentence shorter than the cap
@@ -416,10 +424,53 @@ func classifyProbeAnswer(answer, source string) string {
 	if r := []rune(want); len(r) > 150 {
 		want = string(r[:150])
 	}
+	return want
+}
+
+// classifyProbeAnswer is the deterministic scoring: normalised answer vs
+// the source's opening.
+func classifyProbeAnswer(answer, source string) string {
+	norm := normalizeProbeText(answer)
+	if strings.HasPrefix(norm, "unknown") && len(norm) <= 12 {
+		return "unknown"
+	}
+	want := probeAnswerTarget(source)
 	if want != "" && strings.Contains(norm, want) {
 		return "correct"
 	}
 	return "wrong"
+}
+
+// excerptVisible reports whether the prompt carries a marked excerpt of
+// this event whose text contains the scored target sentence (gap 5): the
+// text between the event reference and the excerpt marker, normalised.
+func excerptVisible(prompt string, ev types.Event, target string) bool {
+	if target == "" {
+		return false
+	}
+	key := fmt.Sprintf("[%s#%d] %s", ev.StreamID, ev.StreamSeq, ev.Actor)
+	const window = 2048
+	normTarget := normalizeProbeText(target)
+	from := 0
+	for {
+		i := strings.Index(prompt[from:], key)
+		if i < 0 {
+			return false
+		}
+		i += from
+		end := i + len(key) + window
+		if end > len(prompt) {
+			end = len(prompt)
+		}
+		seg := prompt[i:end]
+		if m := strings.Index(seg, excerptMarker); m >= 0 {
+			if c := strings.Index(seg, ": "); c >= 0 && c < m {
+				return strings.Contains(normalizeProbeText(seg[c+2:m]), normTarget)
+			}
+			return false
+		}
+		from = i + len(key)
+	}
 }
 
 // normalizeProbeText lower-cases, unifies quote characters and collapses
