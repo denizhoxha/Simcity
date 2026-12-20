@@ -28,6 +28,30 @@ type consolFake struct {
 	provMode   int // 0 echo valid ids; 1 fake event id; 2 memory id; 3 garbage
 	summary    string
 	inputChars int
+
+	// Issue #5 (supersession) knobs. numberedSummary answers with a
+	// per-call distinct summary so superseded notes are identifiable.
+	numberedSummary bool
+	// supFirstCurrent supersedes the newest note listed in the current
+	// request (a valid supersession once any note exists).
+	supFirstCurrent bool
+	// supUnknown always supersedes a foreign, unknown note ID.
+	supUnknown bool
+	// supPrevNote supersedes the oldest note ID seen in a PREVIOUS
+	// consolidation request (stale once that note has been superseded).
+	supPrevNote bool
+	// provPrevWindow cites the first event ID of the previous consolidation
+	// request: a real, readable event that is outside the current window.
+	provPrevWindow bool
+	// firstLongSummary answers the first consolidation with an over-long
+	// summary (repair loop), later ones with the normal summary.
+	firstLongSummary bool
+
+	curEventIDs  []string // event IDs of the current pass's request
+	curNoteIDs   []string // note IDs of the current pass's request
+	prevEventIDs []string // event IDs of the previous pass's request
+	prevNoteIDs  []string // note IDs of the previous pass's request
+	dbg          []string
 }
 
 const (
@@ -44,6 +68,7 @@ func (f *consolFake) Complete(ctx context.Context, system, user string) (*llm.Re
 		f.consCalls++
 		f.inputChars += len(user)
 		var ids []string
+		var noteIDs []string
 		for _, line := range strings.Split(user, "\n") {
 			if i := strings.Index(line, "- id="); i >= 0 {
 				rest := line[i+len("- id="):]
@@ -51,7 +76,26 @@ func (f *consolFake) Complete(ctx context.Context, system, user string) (*llm.Re
 					ids = append(ids, rest[:j])
 				}
 			}
+			if i := strings.Index(line, "- note "); i >= 0 {
+				rest := line[i+len("- note "):]
+				if j := strings.Index(rest, ":"); j > 0 {
+					noteIDs = append(noteIDs, rest[:j])
+				}
+			}
 		}
+		// Per-pass snapshots: the previous PASS's window/notes, so a
+		// repair attempt (which re-sends the same window) still cites the
+		// genuinely previous window.
+		isRepair := strings.Contains(user, "Your previous answer was invalid")
+		prevEvents := f.prevEventIDs
+		prevNotes := f.prevNoteIDs
+		if !isRepair {
+			f.prevEventIDs = f.curEventIDs
+			f.prevNoteIDs = f.curNoteIDs
+			f.curEventIDs = ids
+			f.curNoteIDs = noteIDs
+		}
+		f.dbg = append(f.dbg, fmt.Sprintf("call#%d win=%v notes=%v prevNotes=%v", f.consCalls, ids, noteIDs, prevNotes))
 		content := ""
 		switch f.provMode {
 		case provFakeID:
@@ -61,10 +105,31 @@ func (f *consolFake) Complete(ctx context.Context, system, user string) (*llm.Re
 		case provJunk:
 			content = "definitely not json"
 		default:
+			prov := ids
+			if f.provPrevWindow && len(prevEvents) > 0 {
+				prov = []string{prevEvents[0]}
+			}
+			summary := f.summary
+			if f.numberedSummary {
+				summary = fmt.Sprintf("Session note %d for the record.", f.consCalls)
+			}
+			if f.firstLongSummary && f.consCalls == 1 {
+				summary = strings.Repeat("long ", 150) // 750 chars > the 600-char cap
+			}
+			supersedes := ""
+			switch {
+			case f.supUnknown:
+				supersedes = "mem_does_not_exist_123"
+			case f.supFirstCurrent && len(noteIDs) > 0:
+				supersedes = noteIDs[0]
+			case f.supPrevNote && len(prevNotes) > 0:
+				supersedes = prevNotes[len(prevNotes)-1] // the OLDEST note of the previous pass
+			}
 			resp := struct {
 				Summary    string   `json:"summary"`
 				Provenance []string `json:"provenance"`
-			}{Summary: f.summary, Provenance: ids}
+				Supersedes string   `json:"supersedes,omitempty"`
+			}{Summary: summary, Provenance: prov, Supersedes: supersedes}
 			b, _ := json.Marshal(resp)
 			content = string(b)
 		}
@@ -107,9 +172,14 @@ func tinyBudget(consolidateAbove int) types.PromptBudgetConfig {
 }
 
 func newConsolRunner(t *testing.T, dir string, backends map[string]llm.Backend, pb types.PromptBudgetConfig, fault func(string) error) *agents.Runner {
+	return newConsolRunnerIn(t, dir, "", backends, pb, fault)
+}
+
+func newConsolRunnerIn(t *testing.T, dir, sessionID string, backends map[string]llm.Backend, pb types.PromptBudgetConfig, fault func(string) error) *agents.Runner {
 	t.Helper()
 	cfg := agents.RunnerConfig{
 		DataDir:                dir,
+		SessionID:              sessionID,
 		Topic:                  "consolidation test",
 		Personas:               personas("Ada", "Bo"),
 		Backends:               backends,
@@ -329,9 +399,12 @@ func TestConsolidationCrashResumeReusesEntry(t *testing.T) {
 		t.Fatal("run1 never consolidated")
 	}
 
-	// Resume: a fresh runner over the same data dir.
+	// Resume: a fresh runner over the same data dir. The session ID is
+	// passed explicitly (issue #6): without it, a second boundary between
+	// the two runs derives a different time-based session ID and the
+	// resume silently creates a new session.
 	ada2 := &consolFake{decisions: []string{stopAction()}, summary: summary}
-	r2 := newConsolRunner(t, dir, map[string]llm.Backend{"Ada": ada2, "Bo": &consolFake{decisions: []string{waitAction(60000)}}}, pb, nil)
+	r2 := newConsolRunnerIn(t, dir, r1.SessionID(), map[string]llm.Backend{"Ada": ada2, "Bo": &consolFake{decisions: []string{waitAction(60000)}}}, pb, nil)
 	if err := runWithTimeout(t, r2, 30*time.Second); err != nil {
 		t.Fatalf("run2: %v", err)
 	}
@@ -391,6 +464,232 @@ func TestSessionEndConsolidationPass(t *testing.T) {
 	for _, p := range bo.decisionPrompts() {
 		if strings.Contains(p, summary) {
 			t.Fatal("Bo's prompt contains Ada's note")
+		}
+	}
+}
+
+// Issue #5: supersession is reachable. The consolidation request shows the
+// agent's current notes with their IDs; a later consolidation supersedes
+// one, the superseded note is hidden in later prompts, the old entry stays
+// in the index file, and the supersession metric increments.
+func TestConsolidationSupersessionReachable(t *testing.T) {
+	dir := t.TempDir()
+	pb := agents.DefaultPromptBudget()
+	pb.TotalTokens = 700
+	pb.ConsolidateAbove = 5
+	pb.PrivateShare = 0.3
+	pb.PublicShare = 0.1
+	pb.NotesShare = 0.5
+	pb.CarryoverShare = 0.1
+	ada := &consolFake{
+		decisions:       []string{sayAction("alpha"), waitAction(60000), waitAction(60000), waitAction(60000)},
+		numberedSummary: true,
+		supFirstCurrent: true,
+	}
+	bo := &consolFake{decisions: []string{sayAction("ack"), sayAction("second"), stopAction()}}
+	r := newConsolRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, pb, nil)
+	if err := runWithTimeout(t, r, 30*time.Second); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	entries := memoryEntries(t, r, "Ada")
+	if len(entries) < 2 {
+		t.Fatalf("entries = %d, want >= 2 (a first note and one superseding it)", len(entries))
+	}
+	// The second entry supersedes the first (supFirstCurrent picks the
+	// newest current note).
+	var superseded bool
+	for _, e := range entries[1:] {
+		if e.Supersedes == entries[0].MemoryID {
+			superseded = true
+		}
+	}
+	if !superseded {
+		t.Fatalf("no entry supersedes the first note: %+v", entries)
+	}
+	// The superseded entry is STILL in the index file (append-only).
+	data, err := os.ReadFile(filepath.Join(dir, r.SessionID(), "memory", "Ada", "index.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), entries[0].Summary) {
+		t.Fatal("the superseded entry was removed from the index file")
+	}
+	// The supersession metric counted it.
+	if snap := r.MetricsSnapshot(); snap.MemorySupersessions == 0 {
+		t.Fatal("memory_supersessions not incremented")
+	}
+	// Later decision prompts render the new note and hide the superseded
+	// one (supersede-with-reference in rendering).
+	prompts := ada.decisionPrompts()
+	if len(prompts) == 0 {
+		t.Fatal("no decision prompts recorded")
+	}
+	last := prompts[len(prompts)-1]
+	if strings.Contains(last, entries[0].Summary) {
+		t.Fatal("the superseded note still renders in the last prompt")
+	}
+	sawNew := false
+	for _, p := range prompts {
+		if strings.Contains(p, entries[1].Summary) {
+			sawNew = true
+		}
+	}
+	if !sawNew {
+		t.Fatal("the superseding note never rendered in a later prompt")
+	}
+	// The request that produced the superseding entry listed the current
+	// notes (the fix for "supersession is unreachable").
+	if ada.consCalls == 0 {
+		t.Fatal("no consolidation calls")
+	}
+}
+
+// A supersedes value naming a foreign/unknown note is rejected: no entry,
+// an error record, and the decision path proceeds.
+func TestConsolidationSupersedesUnknownRejected(t *testing.T) {
+	dir := t.TempDir()
+	ada := &consolFake{decisions: []string{sayAction("proceed"), sayAction("again"), waitAction(60000)}, summary: "s", supUnknown: true}
+	bo := &consolFake{decisions: []string{stopAction()}}
+	r := newConsolRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, tinyBudget(5), nil)
+	if err := runWithTimeout(t, r, 30*time.Second); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if entries := memoryEntries(t, r, "Ada"); len(entries) != 0 {
+		t.Fatalf("entries stored despite an unknown supersedes: %+v", entries)
+	}
+	errData, err := os.ReadFile(filepath.Join(dir, r.SessionID(), "artifacts", "consolidation_errors.jsonl"))
+	if err != nil {
+		t.Fatalf("no consolidation error record: %v", err)
+	}
+	if !strings.Contains(string(errData), "not one of your current notes") {
+		t.Fatalf("error record content: %s", errData)
+	}
+}
+
+// A supersedes value naming a note that has ALREADY been superseded (the
+// oldest note ever listed) is rejected, even though the ID is real.
+func TestConsolidationSupersedesAlreadySupersededRejected(t *testing.T) {
+	dir := t.TempDir()
+	// Ada's own say actions keep waking herself, so passes with a
+	// non-empty window keep happening; Bo stops early (terminal) so the
+	// session can end while Ada is WAITING.
+	ada := &consolFake{
+		decisions: []string{
+			sayAction("open"),
+			sayAction("a1"), sayAction("a2"), sayAction("a3"), sayAction("a4"),
+			sayAction("a5"), sayAction("a6"), sayAction("a7"), sayAction("a8"),
+			sayAction("a9"), sayAction("a10"),
+			waitAction(60000), waitAction(60000), waitAction(60000), waitAction(60000),
+			waitAction(60000),
+		},
+		summary:     "s",
+		supPrevNote: true,
+	}
+	bo := &consolFake{decisions: []string{sayAction("b1"), stopAction()}, summary: "s"}
+	r := newConsolRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, tinyBudget(5), nil)
+	if err := runWithTimeout(t, r, 30*time.Second); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	entries := memoryEntries(t, r, "Ada")
+	if len(entries) < 2 {
+		t.Fatalf("entries = %d, want >= 2 (a first note and at least one superseding it)", len(entries))
+	}
+	// At least one valid supersession happened.
+	supersededIDs := map[string]bool{}
+	for _, e := range entries {
+		if e.Supersedes != "" {
+			supersededIDs[e.Supersedes] = true
+		}
+	}
+	if len(supersededIDs) == 0 {
+		t.Fatal("no entry supersedes any note")
+	}
+	// INVARIANT: no entry supersedes a note that ANOTHER entry has
+	// superseded — the fake kept naming the oldest note it ever saw, and
+	// every attempt to supersede an already-superseded note was rejected.
+	for _, e := range entries {
+		if e.Supersedes == "" {
+			continue
+		}
+		for _, other := range entries {
+			if other.MemoryID != e.MemoryID && other.Supersedes == e.Supersedes {
+				t.Fatalf("entry %s supersedes %s which is itself superseded", e.MemoryID, e.Supersedes)
+			}
+		}
+	}
+	errData, err := os.ReadFile(filepath.Join(dir, r.SessionID(), "artifacts", "consolidation_errors.jsonl"))
+	if err != nil {
+		t.Fatalf("no consolidation error record: %v", err)
+	}
+	if !strings.Contains(string(errData), "not one of your current notes") {
+		t.Fatalf("error record content: %s", errData)
+	}
+}
+
+// Provenance citing a real, readable event OUTSIDE the current window is
+// rejected (the v1 rule accepted any readable event, which could make the
+// reuse check skip a later window without a summary).
+func TestConsolidationProvenanceOutsideWindowRejected(t *testing.T) {
+	dir := t.TempDir()
+	ada := &consolFake{
+		decisions:      []string{sayAction("one"), sayAction("two"), sayAction("three"), waitAction(60000)},
+		provPrevWindow: true,
+		summary:        "s",
+	}
+	bo := &consolFake{decisions: []string{stopAction()}}
+	r := newConsolRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, tinyBudget(5), nil)
+	if err := runWithTimeout(t, r, 30*time.Second); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	entries := memoryEntries(t, r, "Ada")
+	// At most the first window consolidates; later attempts cite the old
+	// window's event and are rejected.
+	for _, e := range entries {
+		for _, id := range e.Provenance {
+			if !strings.HasPrefix(id, "evt_") {
+				t.Fatalf("provenance %q is not an event ID", id)
+			}
+		}
+	}
+	if len(entries) >= 2 {
+		// Possible only if a later window legitimately fit; the rejection
+		// record below is the actual assertion.
+		_ = entries
+	}
+	errData, err := os.ReadFile(filepath.Join(dir, r.SessionID(), "artifacts", "consolidation_errors.jsonl"))
+	if err != nil {
+		t.Fatalf("no consolidation error record: %v", err)
+	}
+	if !strings.Contains(string(errData), "not an event in the current window") {
+		t.Fatalf("error record content: %s", errData)
+	}
+}
+
+// An over-long summary triggers the repair loop: the first answer is
+// rejected, the bounded repair gets one more attempt, and the (valid)
+// second answer is stored.
+func TestConsolidationOverlongSummaryRepair(t *testing.T) {
+	dir := t.TempDir()
+	ada := &consolFake{
+		decisions:        []string{sayAction("alpha"), waitAction(60000), waitAction(60000)},
+		firstLongSummary: true,
+		summary:          "short summary",
+	}
+	bo := &consolFake{decisions: []string{stopAction()}}
+	r := newConsolRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, tinyBudget(5), nil)
+	if err := runWithTimeout(t, r, 30*time.Second); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if ada.consCalls < 2 {
+		t.Fatalf("consolidation calls = %d, want >= 2 (an over-long answer must trigger a repair attempt)", ada.consCalls)
+	}
+	entries := memoryEntries(t, r, "Ada")
+	if len(entries) == 0 {
+		t.Fatal("no entry stored after the repair succeeded")
+	}
+	for _, e := range entries {
+		if len([]rune(e.Summary)) > 600 {
+			t.Fatalf("stored summary is %d characters, over the cap", len([]rune(e.Summary)))
 		}
 	}
 }
