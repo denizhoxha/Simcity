@@ -515,7 +515,7 @@ func (h *Hub) dispatchWakesLocked(ev types.Event, reason queue.Reason) {
 }
 
 func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
-	if ev.EventType == types.EventLifecycle {
+	if ev.EventType == types.EventLifecycle || types.IsGoalEventType(ev.EventType) {
 		return nil // control plane: no agent wakes
 	}
 	switch {
@@ -534,6 +534,14 @@ func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
 	case ev.StreamID == types.StreamState:
 		var pl types.StateChangePayload
 		if err := json.Unmarshal(ev.Payload, &pl); err != nil {
+			out := make([]string, len(h.cfg.Agents))
+			copy(out, h.cfg.Agents)
+			return out
+		}
+		// Goal key and endorsement keys wake EVERY agent regardless of
+		// state subscriptions (R3.9 extension, amendment A-09): progress
+		// toward the goal is public to the room.
+		if h.cfg.Goal != nil && (pl.Key == h.cfg.Goal.Key || types.IsEndorseNamespace(pl.Key)) {
 			out := make([]string, len(h.cfg.Agents))
 			copy(out, h.cfg.Agents)
 			return out
@@ -712,8 +720,10 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 			return validationErr("key", "change_state key must be 1..64 characters")
 		}
 		for _, r := range a.Key {
-			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-') {
-				return validationErr("key", "change_state key may only contain [A-Za-z0-9_.-]")
+			// "/" is allowed ONLY inside the reserved goal endorsement
+			// namespace (checkStateKeyLocked, amendment A-10).
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-' || r == '/') {
+				return validationErr("key", "change_state key may only contain [A-Za-z0-9_./-]")
 			}
 		}
 		if len(a.Value) == 0 {
@@ -721,6 +731,9 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 		}
 		if len(a.Value) > 16384 {
 			return validationErr("value", "change_state value exceeds 16384 bytes")
+		}
+		if err := h.checkStateKeyLocked(agentID, a.Key, a.Value); err != nil {
+			return err
 		}
 	case types.ActionWait:
 		if a.SleepMS < 0 || a.SleepMS > 3600000 {
@@ -732,6 +745,40 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 		return validationErr("action", "unknown action %q", a.Action)
 	}
 	return nil
+}
+
+// checkStateKeyLocked enforces the reserved endorsement namespace rules
+// on a change_state write, centrally and BEFORE any application (R2.3,
+// amendment A-10): keys containing "/" exist only for endorsements of
+// the configured goal; an agent writes only its OWN endorsement key; an
+// endorsement value is null (withdrawal) or a value the goal allows.
+// Caller must hold h.mu.
+func (h *Hub) checkStateKeyLocked(agentID, key string, value json.RawMessage) error {
+	if !strings.Contains(key, "/") {
+		return nil // ordinary keys are unrestricted (goal key included)
+	}
+	g := h.cfg.Goal
+	if g == nil {
+		return validationErr("key", "keys in the reserved endorsement namespace require a configured session goal")
+	}
+	gk, agent, ok := types.ParseEndorsementKey(key)
+	if !ok || gk != g.Key {
+		return validationErr("key", "key %q is in the reserved endorsement namespace, which belongs to goal key %q", key, g.Key)
+	}
+	if agent != agentID || !h.agentExists(agentID) {
+		return validationErr("permission", "agent %q may write only its own endorsement key %q", agentID, types.EndorsementKey(g.Key, agentID))
+	}
+	if !isJSONNull(value) && !g.Allows(value) {
+		return validationErr("value", "endorsement value must be null (withdrawal) or a value the goal allows (%s)", g.ConditionText())
+	}
+	return nil
+}
+
+// isJSONNull reports whether value is the JSON null literal (the
+// endorsement withdrawal).
+func isJSONNull(value json.RawMessage) bool {
+	c, ok := types.CanonicalJSON(value)
+	return ok && string(c) == "null"
 }
 
 // ApplyOutcome reports the result of an idempotent action application.
@@ -1047,6 +1094,12 @@ func (h *Hub) ApplyChangeState(ctx context.Context, agent, key string, value jso
 // hold h.mu.
 func (h *Hub) applyChangeStateLocked(ctx context.Context, d types.Decision) (types.Event, error) {
 	key := d.Action.Key
+	// Central re-check (R2.3) for every application path — including the
+	// observer's ApplyChangeState, where an intervention may set the goal
+	// key but may NOT endorse on an agent's behalf (amendment A-09).
+	if err := h.checkStateKeyLocked(d.AgentID, key, d.Action.Value); err != nil {
+		return types.Event{}, err
+	}
 	prev, had := h.state[key]
 	conflict := false
 	var superseded int64
