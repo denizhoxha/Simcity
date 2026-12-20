@@ -112,7 +112,11 @@ type RunnerConfig struct {
 	MaxConsecutiveFailures int // -> agent FAILED; default 3
 	ContextWindow          int // legacy public transcript digest size; still accepted for old configs, the public section is budget-driven now
 	RetryBackoff           time.Duration
-	SkipLLMCheck           bool // skip the endpoint reachability diagnostic
+	// FallbackBackoffCap caps the delayed self-wake after a fallback
+	// wait: the delay starts at RetryBackoff and doubles per
+	// consecutive fallback, up to this cap. Zero -> 60s.
+	FallbackBackoffCap time.Duration
+	SkipLLMCheck       bool // skip the endpoint reachability diagnostic
 	// PromptBudget is the prompt budget / retrieval scoring config for a
 	// NEW session (recorded in session.json); zero -> DefaultPromptBudget.
 	// On resume the durable session config is authoritative.
@@ -157,6 +161,9 @@ func (c *RunnerConfig) withDefaults() {
 	}
 	if c.RetryBackoff <= 0 {
 		c.RetryBackoff = 250 * time.Millisecond
+	}
+	if c.FallbackBackoffCap <= 0 {
+		c.FallbackBackoffCap = 60 * time.Second
 	}
 	if c.EndPassTimeout <= 0 {
 		c.EndPassTimeout = DefaultEndPassTimeout
@@ -654,11 +661,18 @@ func (r *Runner) agentLoop(ctx context.Context, a *Agent) {
 		}
 
 		// Timed sleep is agent-controlled and needs no world tick;
-		// relevant events wake suspended agents early.
+		// relevant events wake suspended agents early. The delayed
+		// fallback self-wake shares the same timer, so a real event
+		// still cuts it short.
 		var timerC <-chan time.Time
 		var timer *time.Timer
-		if a.sleepUntil.After(time.Now()) {
-			timer = time.NewTimer(time.Until(a.sleepUntil))
+		wakeAt := a.sleepUntil
+		timerForSleep := !wakeAt.IsZero()
+		if !a.wakeAfter.IsZero() && (wakeAt.IsZero() || a.wakeAfter.Before(wakeAt)) {
+			wakeAt, timerForSleep = a.wakeAfter, false
+		}
+		if wakeAt.After(time.Now()) {
+			timer = time.NewTimer(time.Until(wakeAt))
 			timerC = timer.C
 		}
 		select {
@@ -670,6 +684,7 @@ func (r *Runner) agentLoop(ctx context.Context, a *Agent) {
 				return // queue closed
 			}
 			_ = sig
+			a.wakeAfter = time.Time{}
 			if !a.sleepUntil.IsZero() {
 				a.sleepUntil = time.Time{}
 				_ = a.hub.SetAgentSleep(ctx, a.id, nil)
@@ -678,8 +693,12 @@ func (r *Runner) agentLoop(ctx context.Context, a *Agent) {
 			if timer != nil {
 				timer.Stop()
 			}
-			a.sleepUntil = time.Time{}
-			_ = a.hub.SetAgentSleep(ctx, a.id, nil)
+			if timerForSleep {
+				a.sleepUntil = time.Time{}
+				_ = a.hub.SetAgentSleep(ctx, a.id, nil)
+			} else {
+				a.wakeAfter = time.Time{}
+			}
 		case <-ctx.Done():
 			if timer != nil {
 				timer.Stop()
