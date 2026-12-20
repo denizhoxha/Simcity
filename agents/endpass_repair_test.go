@@ -104,7 +104,10 @@ func TestEndPassRepairExhaustedFails(t *testing.T) {
 }
 
 // No budget for the repair (reserve spent and the regular cap full):
-// the repair is not made — one call, counted as failed.
+// the repair is not made — one call, counted as failed. The cap leaves
+// two decision calls: Bo needs at most one (stop), so Ada always gets to
+// speak whichever agent runs first, and there is always something for
+// her end pass to consolidate.
 func TestEndPassRepairRefusedCountsFailed(t *testing.T) {
 	dir := t.TempDir()
 	one := 1
@@ -115,7 +118,7 @@ func TestEndPassRepairRefusedCountsFailed(t *testing.T) {
 	}
 	bo := &consolFake{decisions: []string{stopAction()}, summary: "s"}
 	r := newEndPassRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, func(c *agents.RunnerConfig) {
-		c.Budgets = types.Budgets{MaxLLMCalls: 2}
+		c.Budgets = types.Budgets{MaxLLMCalls: 3}
 		c.EndPassReserve = &one
 	})
 	if err := runWithTimeout(t, r, 30*time.Second); err != nil {
@@ -132,8 +135,8 @@ func TestEndPassRepairRefusedCountsFailed(t *testing.T) {
 		t.Fatalf("end_pass_repaired = %d, want 0", snap.EndPassRepaired)
 	}
 	calls, _, _ := r.Hub().BudgetUsage()
-	if calls > 2 {
-		t.Fatalf("budget calls = %d, over the limit 2", calls)
+	if calls > 3 {
+		t.Fatalf("budget calls = %d, over the limit 3", calls)
 	}
 }
 
