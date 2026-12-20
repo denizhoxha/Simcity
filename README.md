@@ -158,15 +158,16 @@ wins (a cap-first end reports the goal status in its reason).
 ./corridor -topic "..." -goal-file goal.json   # one_of / exists, endorsements, hold, closing turns
 ```
 
-A goal holds when the goal key has an allowed value (`equals`, `one_of` or
-`exists`) and enough agents have endorsed that same value by writing the
-reserved key `<goal key>/endorse/<your name>` (`-goal-endorsements
-N|all|majority`, default `majority`; `1` keeps the simple form where one
-write ends the session). Endorsing is an ordinary `change_state` — there is
-no new verb — an agent writes only its own endorsement key, and an
-endorsement for a superseded value stops counting. When the goal holds,
-each agent gets one closing turn, then the session ends with a reason like
-goal: decision = "province" endorsed by 4.
+A goal is decided by signatures alone. Each agent endorses an outcome by
+writing the reserved key `<goal key>/endorse/<your name>` with a value the
+goal allows (`equals`, `one_of` or `exists`; `-goal-endorsements
+N|all|majority`, default `majority`); an agent that writes the goal key
+directly is treated as endorsing it. When the configured number of agents
+endorse the same value, the world writes the goal key itself and the
+session ends — after one closing turn per agent — with a reason like
+goal: decision = "province" endorsed by 4. `1` keeps the simple form where
+one write ends the session, and an operator intervention that sets the goal
+key reaches the goal at once ("set by operator").
 
 ## Personas
 

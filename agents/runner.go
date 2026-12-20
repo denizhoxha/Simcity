@@ -926,7 +926,8 @@ func (r *Runner) closingTurnsActive() bool {
 
 // goalStatusSuffix renders the goal status appended to a budget end
 // reason: e.g.
-// "(goal not reached: 2 of 4 endorsements)".
+// "(goal not reached: 2 of 4 endorsements)". The count is the largest
+// endorsement group seen so far.
 func (r *Runner) goalStatusSuffix() string {
 	prog := r.hub.GoalProgress()
 	if !prog.Configured {
@@ -935,5 +936,5 @@ func (r *Runner) goalStatusSuffix() string {
 	if prog.Reached {
 		return " (goal reached)"
 	}
-	return fmt.Sprintf(" (goal not reached: %d of %d endorsements)", len(prog.Endorsers), prog.Needed)
+	return fmt.Sprintf(" (goal not reached: %d of %d endorsements)", prog.Best, prog.Needed)
 }

@@ -235,9 +235,18 @@ func TestEndorsementKeyWithSpaceInAgentName(t *testing.T) {
 	if _, err := applyDecisionState(t, hub, "Beate Meinl-Reisinger", key, `"province"`); err != nil {
 		t.Fatalf("own endorsement apply: %v", err)
 	}
+	// Klaudia's direct goal-key write counts as her endorsement: the
+	// tally shows both spaced names on "province" (2 of the 3 needed).
 	prog := hub.GoalProgress()
-	if len(prog.Endorsers) != 1 || prog.Endorsers[0] != "Beate Meinl-Reisinger" {
-		t.Fatalf("endorsers = %v, want the spaced name", prog.Endorsers)
+	if len(prog.Tally) != 1 || prog.Tally[0].Endorsers == nil {
+		t.Fatalf("tally = %+v, want the province group", prog)
+	}
+	got := map[string]bool{}
+	for _, e := range prog.Tally[0].Endorsers {
+		got[e] = true
+	}
+	if !got["Beate Meinl-Reisinger"] || !got["Klaudia Tanner"] || prog.Best != 2 {
+		t.Fatalf("endorsers = %v (best %d), want the two spaced names", prog.Tally[0].Endorsers, prog.Best)
 	}
 	// Another agent may not write the spaced key.
 	if err := hub.ValidateAction("Klaudia Tanner", changeStateAction("Klaudia Tanner", key, `"province"`)); err == nil {

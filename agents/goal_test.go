@@ -401,11 +401,11 @@ func TestGoalPromptSection(t *testing.T) {
 	for _, p := range prompts {
 		if strings.Contains(p, "## Session goal") {
 			found = true
-			if !strings.Contains(p, "The session ends when `decision` is one of [\"province\", \"all-at-once\"] and 2 participants have endorsed the same value by setting `decision/endorse/<your name>`.") {
+			if !strings.Contains(p, "The session ends when `decision` is one of [\"province\", \"all-at-once\"] and 2 participants have endorsed the same value by setting `decision/endorse/<your name>`. Setting your own endorsement key is how you support an outcome.") {
 				t.Errorf("condition sentence missing or wrong:\n%s", p)
 			}
-			if !strings.Contains(p, "Current: decision has no value yet (0 of 2 endorsed).") {
-				t.Errorf("progress line missing:\n%s", p)
+			if !strings.Contains(p, "Tally: no endorsements yet.") {
+				t.Errorf("tally line missing:\n%s", p)
 			}
 			if !strings.Contains(p, "[ratified]") {
 				t.Errorf("goal section not labelled ratified")

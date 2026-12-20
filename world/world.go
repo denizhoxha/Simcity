@@ -245,8 +245,14 @@ type Hub struct {
 	goalHoldCommits   int               // public/state commits since the hold started
 	goalClosing       bool              // closing turns active: change_state is rejected
 	goalEndReason     string            // the ready-made goal end reason
-	goalBestEndorsers int               // most endorsers seen for the current value
+	goalBestEndorsers int               // largest endorsement group seen for any value
+	goalEnding        bool              // inside commitGoalReachedLocked: nested evaluation is a no-op
 	goalReachedCh     chan GoalProgress // reached-goal notification (buffered 1)
+
+	// GoalFault is a test seam for crash-recovery tests: it is invoked at
+	// goal commit points; returning an error simulates a crash at that
+	// point. Production code never sets it.
+	goalFault func(point string) error
 }
 
 func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storage.Store, records storage.Records, q queue.Queue) (*Hub, error) {
@@ -317,7 +323,11 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 						if c, ok := types.CanonicalJSON(gpl.Value); ok {
 							value = string(c)
 						}
-						h.goalEndReason = fmt.Sprintf("goal: %s = %s endorsed by %d", gpl.Key, value, len(gpl.Endorsers))
+						if gpl.Operator {
+							h.goalEndReason = fmt.Sprintf("goal: %s = %s set by operator", gpl.Key, value)
+						} else {
+							h.goalEndReason = fmt.Sprintf("goal: %s = %s endorsed by %d", gpl.Key, value, len(gpl.Endorsers))
+						}
 						if cfg.Goal.ClosingTurns > 0 {
 							h.goalClosing = true
 						}
@@ -827,12 +837,23 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 // on a change_state write, centrally and BEFORE any application: keys containing "/" exist only for endorsements of
 // the configured goal; an agent writes only its OWN endorsement key; an
 // endorsement value is null (withdrawal) or a value the goal allows.
-// Caller must hold h.mu.
+// With endorsements above 1 an agent's direct write of the goal key
+// counts as endorsing that value (the write is applied to the agent's
+// own endorsement key), so its value is held to the same rule. Caller
+// must hold h.mu.
 func (h *Hub) checkStateKeyLocked(agentID, key string, value json.RawMessage) error {
-	if !strings.Contains(key, "/") {
-		return nil // ordinary keys are unrestricted (goal key included)
-	}
 	g := h.cfg.Goal
+	if !strings.Contains(key, "/") {
+		if g != nil && g.Endorsements > 1 && key == g.Key && h.agentExists(agentID) {
+			// A direct goal-key write by an agent is applied as its
+			// endorsement; only the world (on quorum) and an operator
+			// intervention set the goal key itself.
+			if !isJSONNull(value) && !g.Allows(value) {
+				return validationErr("value", "writing the goal key %q counts as endorsing it: the value must be one the goal allows (%s) or null to withdraw", key, g.ConditionText())
+			}
+		}
+		return nil // ordinary keys are otherwise unrestricted
+	}
 	if g == nil {
 		return validationErr("key", "keys in the reserved endorsement namespace require a configured session goal")
 	}
@@ -1186,7 +1207,16 @@ func (h *Hub) applyChangeStateLocked(ctx context.Context, d types.Decision) (typ
 	if err := h.checkStateKeyLocked(d.AgentID, key, d.Action.Value); err != nil {
 		return types.Event{}, err
 	}
-	prev, had := h.state[key]
+	// An agent's direct write of the goal key is applied as a write to
+	// its own endorsement key with the same value: the goal key itself
+	// changes only by the world (on quorum) or an operator intervention.
+	// The decision record keeps the requested key; the committed event
+	// shows what was applied.
+	appliedKey := key
+	if g := h.cfg.Goal; g != nil && g.Endorsements > 1 && key == g.Key && h.agentExists(d.AgentID) {
+		appliedKey = types.EndorsementKey(g.Key, d.AgentID)
+	}
+	prev, had := h.state[appliedKey]
 	conflict := false
 	var superseded int64
 	if had && len(d.TriggerEvents) > 0 {
@@ -1204,12 +1234,12 @@ func (h *Hub) applyChangeStateLocked(ctx context.Context, d types.Decision) (typ
 			conflict = true
 			superseded = prev.Seq
 			if h.cfg.ConflictPolicy == PolicyReject {
-				return types.Event{}, fmt.Errorf("%w: key %q changed after the decision's trigger batch (superseded seq %d)", ErrStateConflict, key, superseded)
+				return types.Event{}, fmt.Errorf("%w: key %q changed after the decision's trigger batch (superseded seq %d)", ErrStateConflict, appliedKey, superseded)
 			}
 		}
 	}
 	pl := types.StateChangePayload{
-		Key:           key,
+		Key:           appliedKey,
 		Value:         d.Action.Value,
 		Conflict:      conflict,
 		SupersededSeq: superseded,
@@ -1575,6 +1605,16 @@ func (h *Hub) StateSnapshot() map[string]StateView {
 
 // Metrics returns the session metrics collector.
 func (h *Hub) Metrics() *Metrics { return &h.metrics }
+
+// SetGoalCommitFault installs the crash-recovery test seam for the goal
+// ending: the hook is invoked at goal commit points ("before_goal_reached");
+// returning an error simulates a crash there, leaving the durable state
+// as it was at that point. Production code never sets it.
+func (h *Hub) SetGoalCommitFault(fn func(point string) error) {
+	h.mu.Lock()
+	h.goalFault = fn
+	h.mu.Unlock()
+}
 
 // RecordValidationRetry counts a bounded validation/repair attempt.
 func (h *Hub) RecordValidationRetry() { h.metrics.recordValidationRetry() }
