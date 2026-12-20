@@ -191,13 +191,12 @@ func (h *Hub) commitGoalReachedLocked(ctx context.Context, anchor int64, value j
 		return
 	}
 	h.goalReached = true
-	canonical, ok := types.CanonicalJSON(value)
 	vs := string(value)
-	if ok {
-		vs = string(canonical)
+	if c, ok := types.CanonicalJSON(value); ok {
+		vs = string(c)
 	}
 	h.goalEndReason = fmt.Sprintf("goal: %s = %s endorsed by %d", g.Key, vs, len(endorsers))
-	h.metrics.recordGoalReached(anchor, endorsers, h.budgetCalls, h.commitCounter, g.Key, vs)
+	h.metrics.recordGoalReached(anchor, endorsers, h.metrics.llmCalls, h.commitCounter)
 	if g.ClosingTurns > 0 {
 		h.goalClosing = true
 	}

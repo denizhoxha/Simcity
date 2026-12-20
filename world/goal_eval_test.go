@@ -294,3 +294,55 @@ func TestGoalFailedAgentEndorsementCounts(t *testing.T) {
 		t.Fatalf("FAILED agent's endorsement did not count: %+v", p)
 	}
 }
+
+// The metrics snapshot carries the goal fields when a goal is configured
+// and reached, and omits them entirely otherwise.
+func TestGoalMetricsSnapshot(t *testing.T) {
+	ctx := context.Background()
+	in := goalInputOf(func(g *types.GoalInput) { g.Equals = json.RawMessage(`"ratified"`) }, "1")
+	hub, _ := bootstrapWithGoal(t, in, "Ada", "Bo")
+	hub.RecordLLMUsage(100, 50, 0, 0) // one accounted decision call
+	writeState(t, hub, "Ada", "decision", `"ratified"`)
+	snap := hub.Metrics().Snapshot()
+	if !snap.GoalReached || snap.GoalReachedStateSeq <= 0 {
+		t.Fatalf("snapshot goal fields = %+v", snap)
+	}
+	if len(snap.GoalEndorsers) != 1 || snap.GoalEndorsers[0] != "Ada" {
+		t.Fatalf("goal endorsers = %v", snap.GoalEndorsers)
+	}
+	if snap.LLMCallsAtGoal != 1 || snap.EventsAtGoal <= 0 {
+		t.Fatalf("calls/events at goal = %d/%d", snap.LLMCallsAtGoal, snap.EventsAtGoal)
+	}
+	data, _ := json.Marshal(snap)
+	if !strings.Contains(string(data), `"goal_reached":true`) {
+		t.Fatal("goal_reached missing from the serialized snapshot")
+	}
+
+	// Unmet goal: best endorsements are reported.
+	in2 := goalInputOf(func(g *types.GoalInput) { g.Equals = json.RawMessage(`"ratified"`) }, "2")
+	hub2, _ := bootstrapWithGoal(t, in2, "Ada", "Bo")
+	writeState(t, hub2, "Ada", "decision", `"ratified"`)
+	writeState(t, hub2, "Ada", types.EndorsementKey("decision", "Ada"), `"ratified"`)
+	snap2 := hub2.Metrics().Snapshot()
+	if snap2.GoalReached || snap2.GoalBestEndorsements != 1 {
+		t.Fatalf("unmet snapshot = %+v", snap2)
+	}
+
+	// No goal: the goal fields are omitted from metrics.json entirely.
+	hub3, _ := bootstrap(t, "Ada", "Bo")
+	data3, _ := json.Marshal(hub3.Metrics().Snapshot())
+	for _, key := range []string{"goal_reached", "goal_endorsers", "llm_calls_at_goal", "events_at_goal", "goal_best_endorsements", "closing_turns"} {
+		if strings.Contains(string(data3), `"`+key) {
+			t.Fatalf("goal-less metrics carry %q: %s", key, data3)
+		}
+	}
+
+	// Closing-turn counters are visible.
+	hub3.RecordClosingTurnRun()
+	hub3.RecordClosingTurnSkipped()
+	snap3 := hub3.Metrics().Snapshot()
+	if snap3.ClosingTurnsRun != 1 || snap3.ClosingTurnsSkipped != 1 {
+		t.Fatalf("closing counters = %+v", snap3)
+	}
+	_ = ctx
+}

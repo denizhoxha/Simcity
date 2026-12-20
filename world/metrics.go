@@ -65,7 +65,6 @@ type Metrics struct {
 	goalReached          bool
 	goalReachedStateSeq  int64
 	goalEndorsers        []string
-	goalKeyValue         string
 	llmCallsAtGoal       int
 	eventsAtGoal         int64
 	goalBestEndorsements int
@@ -122,6 +121,19 @@ type MetricsSnapshot struct {
 	CarryoverDistilled     int `json:"carryover_distilled"`
 	CarryoverFallback      int `json:"carryover_fallback"`
 	CarryoverRenderOmitted int `json:"carryover_render_omitted"`
+	// Goal-based ending (amendment A-09): additive to the R5.6 schema,
+	// omitted when no goal is configured (or the value is zero) so the
+	// existing fields and a goal-less session's metrics.json are
+	// unchanged. goal_best_endorsements is the "how far did we get"
+	// figure for sessions that ended with the goal unmet.
+	GoalReached          bool     `json:"goal_reached,omitempty"`
+	GoalReachedStateSeq  int64    `json:"goal_reached_state_seq,omitempty"`
+	GoalEndorsers        []string `json:"goal_endorsers,omitempty"`
+	LLMCallsAtGoal       int      `json:"llm_calls_at_goal,omitempty"`
+	EventsAtGoal         int64    `json:"events_at_goal,omitempty"`
+	GoalBestEndorsements int      `json:"goal_best_endorsements,omitempty"`
+	ClosingTurnsRun      int      `json:"closing_turns_run,omitempty"`
+	ClosingTurnsSkipped  int      `json:"closing_turns_skipped,omitempty"`
 }
 
 func (m *Metrics) recordCommit() {
@@ -277,12 +289,11 @@ func (m *Metrics) recordGoalBest(n int) {
 // recordGoalReached records the goal_reached position: the anchoring
 // state sequence, the endorsers, and the budget position at the goal
 // (amendment A-09).
-func (m *Metrics) recordGoalReached(stateSeq int64, endorsers []string, llmCalls int, events int64, key, value string) {
+func (m *Metrics) recordGoalReached(stateSeq int64, endorsers []string, llmCalls int, events int64) {
 	m.mu.Lock()
 	m.goalReached = true
 	m.goalReachedStateSeq = stateSeq
 	m.goalEndorsers = append([]string(nil), endorsers...)
-	m.goalKeyValue = key + " = " + value
 	m.llmCallsAtGoal = llmCalls
 	m.eventsAtGoal = events
 	m.mu.Unlock()
@@ -410,5 +421,13 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		CarryoverDistilled:       m.carryoverDistilled,
 		CarryoverFallback:        m.carryoverFallback,
 		CarryoverRenderOmitted:   m.carryoverRenderOmitted,
+		GoalReached:              m.goalReached,
+		GoalReachedStateSeq:      m.goalReachedStateSeq,
+		GoalEndorsers:            append([]string(nil), m.goalEndorsers...),
+		LLMCallsAtGoal:           m.llmCallsAtGoal,
+		EventsAtGoal:             m.eventsAtGoal,
+		GoalBestEndorsements:     m.goalBestEndorsements,
+		ClosingTurnsRun:          m.closingTurnsRun,
+		ClosingTurnsSkipped:      m.closingTurnsSkipped,
 	}
 }
