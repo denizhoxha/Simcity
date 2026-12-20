@@ -95,7 +95,7 @@ func TestOpenAISuccessParsesUsage(t *testing.T) {
 	if gotBody["model"] != "test-model" {
 		t.Fatalf("request model = %v", gotBody["model"])
 	}
-	// R6.5: the key is read from the named env var; it never appears in
+	// The key is read from the named env var; it never appears in
 	// config objects, logs or exports (verified by inspection of llm.go).
 }
 
@@ -187,6 +187,6 @@ func TestReachable(t *testing.T) {
 	l.Close()
 	err = llm.Reachable(llm.Config{BaseURL: "http://" + dead + "/v1/chat/completions"}, time.Second)
 	if err == nil {
-		t.Fatal("Reachable on dead endpoint should fail (R6.4)")
+		t.Fatal("Reachable on dead endpoint should fail")
 	}
 }

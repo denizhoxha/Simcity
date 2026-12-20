@@ -8,7 +8,7 @@ import (
 	"corridor/types"
 )
 
-// Metrics collects cost and latency quantities per session (R5.6): LLM
+// Metrics collects cost and latency quantities per session: LLM
 // calls and tokens, event-to-wake-up latency (push path), decision
 // latency, action-persistence latency, validation retries, errors and
 // recovery attempts. Percentiles (P50/P95) are reported alongside
@@ -28,10 +28,10 @@ type Metrics struct {
 	processErrors     int
 	recoveryAttempts  int
 	applyDuplicates   int
-	actionsByType     map[string]int // action name -> applied count (M5: additive visibility)
-	notesByRecipient  map[string]int // recipient name -> private note+whisper count (M5)
+	actionsByType     map[string]int // action name -> applied count (additive visibility)
+	notesByRecipient  map[string]int // recipient name -> private note+whisper count
 
-	// Bounded consolidation accounting (design v2 M2, R5.6): reported
+	// Bounded consolidation accounting: reported
 	// SEPARATELY from decision calls.
 	memoryEntries       int
 	memorySupersessions int
@@ -45,7 +45,7 @@ type Metrics struct {
 	privateTextLeaks         int
 	carryoverEntriesAppended int
 
-	// Session-end pass outcomes per agent (issue #3): every outcome is
+	// Session-end pass outcomes per agent: every outcome is
 	// visible, never silent.
 	endPassRan           int
 	endPassNothingToDo   int
@@ -53,14 +53,14 @@ type Metrics struct {
 	endPassFailed        int
 	endPassTimeout       int
 
-	// Carryover path counters (issue #8): which path produced each
+	// Carryover path counters: which path produced each
 	// session-end carryover entry, and how many entries a prompt render
 	// had to leave out.
 	carryoverDistilled     int
 	carryoverFallback      int
 	carryoverRenderOmitted int
 
-	// Goal-based ending counters (amendment A-09): recorded when the
+	// Goal-based ending counters: recorded when the
 	// goal is reached and while closing turns run.
 	goalReached          bool
 	goalReachedStateSeq  int64
@@ -72,7 +72,7 @@ type Metrics struct {
 	closingTurnsSkipped  int
 }
 
-// MetricsSnapshot is a point-in-time metrics report (R5.6).
+// MetricsSnapshot is a point-in-time metrics report.
 type MetricsSnapshot struct {
 	Commits              int     `json:"commits"`
 	LLMCalls             int     `json:"llm_calls"`
@@ -93,12 +93,12 @@ type MetricsSnapshot struct {
 	ApplyLatencyP95Ms    float64 `json:"apply_latency_p95_ms"`
 	ApplyLatencyAvgMs    float64 `json:"apply_latency_avg_ms"`
 	// ActionsByType counts applied decisions per action kind (say/note/
-	// whisper/change_state/wait/stop). Additive to the R5.6 schema (M5).
+	// whisper/change_state/wait/stop). Additive to the metrics schema.
 	ActionsByType map[string]int `json:"actions_by_type"`
 	// NotesSentByRecipient counts private note+whisper messages per
-	// recipient. Additive to the R5.6 schema (M5).
+	// recipient. Additive to the metrics schema.
 	NotesSentByRecipient map[string]int `json:"notes_sent_by_recipient"`
-	// Memory keys (design v2 section 6): additive to the R5.6 schema.
+	// Memory keys: additive to the metrics schema.
 	// Consolidation is reported SEPARATELY from decision calls (llm_calls
 	// counts decision calls only).
 	MemoryEntriesTotal       int     `json:"memory_entries_total"`
@@ -111,17 +111,17 @@ type MetricsSnapshot struct {
 	RetrievalCandidates      int     `json:"retrieval_candidates"`
 	RetrievalSelected        int     `json:"retrieval_selected"`
 	PrivateTextLeaks         int     `json:"private_text_leaks"`
-	// End-pass outcomes (issue #3): additive to the R5.6 schema.
+	// End-pass outcomes: additive to the metrics schema.
 	EndPassRan           int `json:"end_pass_ran"`
 	EndPassNothingToDo   int `json:"end_pass_nothing_to_do"`
 	EndPassSkippedBudget int `json:"end_pass_skipped_budget"`
 	EndPassFailed        int `json:"end_pass_failed"`
 	EndPassTimeout       int `json:"end_pass_timeout"`
-	// Carryover paths (issue #8): additive to the R5.6 schema.
+	// Carryover paths: additive to the metrics schema.
 	CarryoverDistilled     int `json:"carryover_distilled"`
 	CarryoverFallback      int `json:"carryover_fallback"`
 	CarryoverRenderOmitted int `json:"carryover_render_omitted"`
-	// Goal-based ending (amendment A-09): additive to the R5.6 schema,
+	// Goal-based ending: additive to the metrics schema,
 	// omitted when no goal is configured (or the value is zero) so the
 	// existing fields and a goal-less session's metrics.json are
 	// unchanged. goal_best_endorsements is the "how far did we get"
@@ -142,7 +142,7 @@ func (m *Metrics) recordCommit() {
 	m.mu.Unlock()
 }
 
-// recordWakeLatency records event-to-wake latency (R5.6, measured
+// recordWakeLatency records event-to-wake latency (measured
 // separately from LLM decision latency). Nanosecond resolution: in-process
 // wakes are sub-microsecond.
 func (m *Metrics) recordWakeLatency(d time.Duration) {
@@ -151,7 +151,7 @@ func (m *Metrics) recordWakeLatency(d time.Duration) {
 	m.mu.Unlock()
 }
 
-// recordDecisionLatency records LLM inference latency (R5.6).
+// recordDecisionLatency records LLM inference latency.
 func (m *Metrics) recordDecisionLatency(d time.Duration) {
 	m.mu.Lock()
 	m.decisionLatMs = append(m.decisionLatMs, float64(d.Nanoseconds())/1e6)
@@ -198,7 +198,7 @@ func (m *Metrics) recordApplyDuplicate() {
 }
 
 // recordMemoryEntry counts one appended memory entry; superseded notes
-// whether it supersedes an earlier one (design v2 section 6).
+// whether it supersedes an earlier one.
 func (m *Metrics) recordMemoryEntry(superseded bool) {
 	m.mu.Lock()
 	m.memoryEntries++
@@ -209,7 +209,7 @@ func (m *Metrics) recordMemoryEntry(superseded bool) {
 }
 
 // RecordConsolidationUsage accounts one consolidation LLM call: tokens,
-// estimated cost and latency, against the session budget (R5.6) and in
+// estimated cost and latency, against the session budget and in
 // metrics SEPARATELY from decision calls.
 func (m *Metrics) recordConsolidation(in, out int, cost float64, latency time.Duration) {
 	m.mu.Lock()
@@ -238,7 +238,7 @@ func (m *Metrics) recordCarryoverAppended(n int) {
 	m.mu.Unlock()
 }
 
-// recordEndPass counts one session-end-pass outcome (issue #3).
+// recordEndPass counts one session-end-pass outcome.
 func (m *Metrics) recordEndPass(outcome string) {
 	m.mu.Lock()
 	switch outcome {
@@ -257,7 +257,7 @@ func (m *Metrics) recordEndPass(outcome string) {
 }
 
 // recordCarryoverPath counts which path produced a session-end carryover
-// entry (issue #8).
+// entry.
 func (m *Metrics) recordCarryoverPath(distilled bool) {
 	m.mu.Lock()
 	if distilled {
@@ -269,7 +269,7 @@ func (m *Metrics) recordCarryoverPath(distilled bool) {
 }
 
 // recordCarryoverOmitted counts carryover entries a prompt render had to
-// leave out of the section (issue #8).
+// leave out of the section.
 func (m *Metrics) recordCarryoverOmitted(n int) {
 	m.mu.Lock()
 	m.carryoverRenderOmitted += n
@@ -277,7 +277,7 @@ func (m *Metrics) recordCarryoverOmitted(n int) {
 }
 
 // recordGoalBest tracks the most endorsers seen for the current goal
-// value (the "goal not reached" progress figure, amendment A-09).
+// value (the "goal not reached" progress figure).
 func (m *Metrics) recordGoalBest(n int) {
 	m.mu.Lock()
 	if n > m.goalBestEndorsements {
@@ -287,8 +287,7 @@ func (m *Metrics) recordGoalBest(n int) {
 }
 
 // recordGoalReached records the goal_reached position: the anchoring
-// state sequence, the endorsers, and the budget position at the goal
-// (amendment A-09).
+// state sequence, the endorsers, and the budget position at the goal.
 func (m *Metrics) recordGoalReached(stateSeq int64, endorsers []string, llmCalls int, events int64) {
 	m.mu.Lock()
 	m.goalReached = true
@@ -313,7 +312,7 @@ func (m *Metrics) recordClosingTurnSkipped() {
 	m.mu.Unlock()
 }
 
-// recordAction counts one successfully applied action (M5: private-channel
+// recordAction counts one successfully applied action (private-channel
 // visibility in metrics without manual decision counting). recipient is
 // only set for the private actions (note/whisper); it is empty otherwise.
 func (m *Metrics) recordAction(action types.ActionType, recipient string) {
@@ -366,7 +365,7 @@ func sortedCopy(s []float64) []float64 {
 }
 
 // Snapshot returns the current metrics report with P50/P95 percentiles
-// (R5.6 requires percentiles as well as averages).
+// (requires percentiles as well as averages).
 func (m *Metrics) Snapshot() MetricsSnapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()

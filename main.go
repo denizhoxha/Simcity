@@ -1,12 +1,12 @@
 // Corridor — an event-driven, modular-monolith multi-agent world
 // (requirements_corridor_v0.3.1-fs.md). One binary, one process: the
-// runner hosts the event streams, the queues and all agents (R2.1). The
-// only runtime requirement is an LLM endpoint (R1.7); ZERO external
-// infrastructure (D1, R6.4).
+// runner hosts the event streams, the queues and all agents. The
+// only runtime requirement is an LLM endpoint; ZERO external
+// infrastructure.
 //
-// main.go is the composition root only (R2.2): it loads personas and wires
+// main.go is the composition root only: it loads personas and wires
 // modules. Secrets come from environment variables named in flags/config —
-// never embedded here, in objects, logs or exports (R6.5).
+// never embedded here, in objects, logs or exports.
 package main
 
 import (
@@ -28,32 +28,32 @@ import (
 
 func main() {
 	var (
-		dataDir        = flag.String("data-dir", "corridor-data", "local data directory (R3.2)")
+		dataDir        = flag.String("data-dir", "corridor-data", "local data directory")
 		topic          = flag.String("topic", "Austria, hour 40 of a 72-hour winter blackout. The crisis cabinet must decide: restore power province-by-province or all-at-once; who receives the last generators and hospital fuel; whether the Bundesheer is deployed to the streets; and what the nation is told tonight. IMPORTANT: this is a political room - you have two private actions: note (a written memo, a matter of record) and whisper (spoken in confidence, settled in the corridor). Use them to coach allies, trade favours, warn each other, and settle arrangements before they go public.", "session topic")
-		personasDir    = flag.String("personas", "personas-at-crisis", "persona folders (R2.5)")
+		personasDir    = flag.String("personas", "personas-at-crisis", "persona folders")
 		agentFilter    = flag.String("agents", "", "comma-separated subset of persona names to run (default: all)")
 		sessionID      = flag.String("session-id", "", "resume an existing session instead of creating one")
-		llmURL         = flag.String("llm-url", "http://127.0.0.1:8000/v1/chat/completions", "OpenAI-compatible chat completions endpoint (R4.6)")
+		llmURL         = flag.String("llm-url", "http://127.0.0.1:8000/v1/chat/completions", "OpenAI-compatible chat completions endpoint")
 		llmModel       = flag.String("llm-model", "Duckets/Qwen4-35B-A3B-Splash-8bit", "model name")
-		llmKeyEnv      = flag.String("llm-key-env", "", "name of the env var holding the LLM API key (R6.5); empty = no auth")
+		llmKeyEnv      = flag.String("llm-key-env", "", "name of the env var holding the LLM API key; empty = no auth")
 		temperature    = flag.Float64("temperature", 0.7, "sampling temperature")
-		maxLLMCalls    = flag.Int("max-llm-calls", 0, "session budget: max LLM calls (0 = unlimited, R5.6)")
+		maxLLMCalls    = flag.Int("max-llm-calls", 0, "session budget: max LLM calls (0 = unlimited)")
 		maxTokens      = flag.Int("max-tokens", 0, "session budget: max tokens (0 = unlimited)")
 		maxCost        = flag.Float64("max-cost", 0, "session budget: max estimated USD cost (0 = unlimited)")
 		maxWallClock   = flag.Float64("max-wall-clock", 0, "session budget: max wall-clock seconds (0 = unlimited)")
-		conflictPolicy = flag.String("conflict-policy", "lww", "world-state conflict policy: lww | reject (R3.11)")
-		privateCh      = flag.Bool("private", true, "enable the private note channel (M3)")
-		carryoverCh    = flag.Bool("carryover", false, "opt into cross-session carryover memory (M4, design v2)")
-		skipLLMCheck   = flag.Bool("skip-llm-check", false, "skip the LLM endpoint reachability diagnostic (R6.4)")
-		maxRepair      = flag.Int("max-repair", 3, "bounded repair attempts on invalid LLM output (R4.4)")
-		probeSession   = flag.String("probe", "", "offline recall probe: run against an existing session id and exit (design v2 section 6)")
+		conflictPolicy = flag.String("conflict-policy", "lww", "world-state conflict policy: lww | reject")
+		privateCh      = flag.Bool("private", true, "enable the private note channel")
+		carryoverCh    = flag.Bool("carryover", true, "cross-session carryover memory for new sessions (-carryover=false to disable)")
+		skipLLMCheck   = flag.Bool("skip-llm-check", false, "skip the LLM endpoint reachability diagnostic")
+		maxRepair      = flag.Int("max-repair", 3, "bounded repair attempts on invalid LLM output")
+		probeSession   = flag.String("probe", "", "offline recall probe: run against an existing session id and exit")
 		probeAgent     = flag.String("probe-agent", "", "probe: agent to measure (required with -probe)")
 		probePosition  = flag.Int64("probe-position", 0, "probe: public stream position; 0 = end of session")
-		probeLegacy    = flag.Bool("probe-legacy", false, "probe: score the pre-STEP-1 prompt builder baseline")
-		probeTotal     = flag.Int("probe-total-tokens", 0, "probe: override the prompt budget total (0 = session config); observer experiment for M1 selection")
+		probeLegacy    = flag.Bool("probe-legacy", false, "probe: score the prompt builder baseline")
+		probeTotal     = flag.Int("probe-total-tokens", 0, "probe: override the prompt budget total (0 = session config); observer experiment for retrieval selection")
 		probeLLM       = flag.Bool("probe-llm", false, "probe: also score with the LLM endpoint (-llm-url)")
-		consAbove      = flag.Int("consolidate-above", 0, "new sessions only: override the in-cycle consolidation trigger (tokens; 0 = default 1500); observer experiment for M2 supersession")
-		goalFlag       = flag.String("goal", "", "optional session goal, simple form 'key=value' (string value): the session ends when the goal holds (amendment A-09)")
+		consAbove      = flag.Int("consolidate-above", 0, "new sessions only: override the in-cycle consolidation trigger (tokens; 0 = default 1500); observer experiment for supersession")
+		goalFlag       = flag.String("goal", "", "optional session goal, simple form 'key=value' (string value): the session ends when the goal holds")
 		goalFile       = flag.String("goal-file", "", "optional session goal from a JSON file (full object; -goal and -goal-file are mutually exclusive)")
 		goalEndorse    = flag.String("goal-endorsements", "", "goal endorsements: N | all | majority (default: majority when a goal is set)")
 	)
@@ -79,7 +79,7 @@ func main() {
 		personas = filtered
 	}
 
-	// Offline recall probe (design v2 section 6): observer-side, not part
+	// Offline recall probe: observer-side, not part
 	// of a session; exits after writing the artifact.
 	if *probeSession != "" {
 		if *probeAgent == "" {
@@ -95,7 +95,7 @@ func main() {
 		}
 		if *probeTotal > 0 {
 			// Patch ONLY the total: the session's own shares and weights
-			// stay in force (issue #2).
+			// stay in force.
 			opts.TotalTokensOverride = *probeTotal
 		}
 		if *probeLLM {
@@ -143,7 +143,7 @@ func main() {
 		},
 	}
 	if *consAbove > 0 {
-		// Observer experiment (M2 supersession): the trigger threshold is
+		// Observer experiment (supersession): the trigger threshold is
 		// part of the prompt budget config recorded for a NEW session; on
 		// resume the durable session config stays authoritative.
 		pb := agents.DefaultPromptBudget()
@@ -151,7 +151,7 @@ func main() {
 		cfg.PromptBudget = pb
 	}
 
-	// Goal-based ending (amendment A-09): flags for NEW sessions only; on
+	// Goal-based ending: flags for NEW sessions only; on
 	// resume the stored goal is authoritative (the runner logs this).
 	if *goalFlag != "" && *goalFile != "" {
 		log.Fatalf("corridor: use -goal or -goal-file, not both")
@@ -196,7 +196,7 @@ func main() {
 		log.Printf("corridor: run ended: %v", err)
 	}
 
-	// Session report (R5.6): percentiles as well as averages.
+	// Session report: percentiles as well as averages.
 	snap := runner.MetricsSnapshot()
 	st, reason := runner.Hub().SessionStatus()
 	log.Printf("corridor: session %s state=%s reason=%q", runner.SessionID(), st, reason)

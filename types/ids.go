@@ -35,11 +35,11 @@ func NewEventID() string { return "evt_" + NewUUIDv7() }
 func NewDecisionID() string { return "dec_" + NewUUIDv7() }
 
 // NewActionID returns a fresh unique, stable action ID. Action IDs are the
-// idempotency keys for action application (R3.6).
+// idempotency keys for action application.
 func NewActionID() string { return "act_" + NewUUIDv7() }
 
 // ActionEventID derives a deterministic, globally unique event ID from a
-// stable action ID and a role suffix (R3.6 idempotency): re-applying an
+// stable action ID and a role suffix (idempotency): re-applying an
 // action reuses the same event IDs, and the store's immutability check
 // makes a re-commit a no-op instead of a duplicate.
 func ActionEventID(actionID, suffix string) string {

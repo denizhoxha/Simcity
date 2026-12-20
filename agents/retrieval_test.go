@@ -152,7 +152,7 @@ func TestSelectionRespectsBudget(t *testing.T) {
 }
 
 // Selection never produces an event the caller did not pass in: no
-// unauthorized event can ever be a candidate (R2.7 by construction).
+// unauthorized event can ever be a candidate (by construction).
 func TestSelectionOnlyFromGivenCandidates(t *testing.T) {
 	pb := budgetCfg()
 	cands := []retrievalCandidate{
@@ -173,7 +173,7 @@ func TestSelectionOnlyFromGivenCandidates(t *testing.T) {
 }
 
 // Salience awards the addressed point for public messages that mention
-// the agent by a single name token (issue #7): the old full-name
+// the agent by a single name token: the old full-name
 // strings.Contains rule never fired on live dialogue.
 func TestSalienceAddressedByNameToken(t *testing.T) {
 	ev := func(text string) types.Event {
@@ -200,7 +200,7 @@ func TestSalienceAddressedByNameToken(t *testing.T) {
 	}
 }
 
-// Gap 6: the shared name matcher changes RETRIEVAL, not just the probe's
+// The shared name matcher changes RETRIEVAL, not just the probe's
 // population. Under a budget that admits exactly one public message, the
 // message addressed by FIRST NAME / POSSESSIVE only is selected; under
 // the OLD full-name rule (strings.Contains of the full persona name) the

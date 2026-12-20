@@ -10,14 +10,14 @@ import (
 	"time"
 )
 
-// Persona is a folder-based agent persona (R2.5): personas/<Name>/*.md.
+// Persona is a folder-based agent persona: personas/<Name>/*.md.
 // The folder name is the agent name. An optional decision-guidance.md
 // (legacy name: DECISION.md) overrides the decision prompt for that
 // persona.
 const (
-	// DecisionGuidanceFile is the persona decision-guidance file (R2.5).
+	// DecisionGuidanceFile is the persona decision-guidance file.
 	DecisionGuidanceFile = "decision-guidance.md"
-	// LegacyDecisionFile is the pre-M5 name of the decision-guidance file;
+	// LegacyDecisionFile is the earlier name of the decision-guidance file;
 	// it is still accepted so existing persona folders keep working.
 	LegacyDecisionFile = "DECISION.md"
 )
@@ -25,7 +25,7 @@ const (
 type Persona struct {
 	Name    string            // folder name = agent name
 	Files   map[string]string // base filename (e.g. "profile.md") -> content
-	Version string            // sha256 over sorted contents (persona version, R4.3)
+	Version string            // sha256 over sorted contents (persona version)
 }
 
 // LoadPersona reads a persona folder. Only top-level *.md files are read.
@@ -68,7 +68,7 @@ func LoadPersona(dir string) (*Persona, error) {
 // alphabetically.
 var personaFileOrder = []string{"profile.md", "interests.md", "views.md"}
 
-// PromptBlock renders the persona dossier for prompt assembly (R2.6: an
+// PromptBlock renders the persona dossier for prompt assembly (an
 // agent knows its own dossier; other agents' dossiers are not authorized).
 func (p *Persona) PromptBlock() string {
 	var b strings.Builder
@@ -93,7 +93,7 @@ func (p *Persona) PromptBlock() string {
 }
 
 // DecisionGuidanceOverride returns the decision-guidance content if
-// present (R2.5): decision-guidance.md (or the legacy DECISION.md)
+// present: decision-guidance.md (or the legacy DECISION.md)
 // overrides the default decision prompt for this persona.
 func (p *Persona) DecisionGuidanceOverride() (string, bool) {
 	if c, ok := p.Files[DecisionGuidanceFile]; ok && strings.TrimSpace(c) != "" {
@@ -105,11 +105,11 @@ func (p *Persona) DecisionGuidanceOverride() (string, bool) {
 	return "", false
 }
 
-// Checkpoint is the per-agent recovery checkpoint (R4.3), persisted
+// Checkpoint is the per-agent recovery checkpoint, persisted
 // atomically under <session>/checkpoints/<agent>/checkpoint.json. It
 // identifies lifecycle status, persona version, per-stream cursors,
-// pending/in-progress decision IDs with lifecycle stage, memory refs
-// (M4 hook), and model settings.
+// pending/in-progress decision IDs with lifecycle stage, memory refs,
+// and model settings.
 type Checkpoint struct {
 	SessionID      string           `json:"session_id"`
 	AgentID        string           `json:"agent_id"`
@@ -118,22 +118,21 @@ type Checkpoint struct {
 	PersonaVersion string           `json:"persona_version"`
 	Cursors        map[string]int64 `json:"cursors"` // stream string -> last processed seq (-1 = none)
 	// MemoryCursors records, per stream, the last event seq included in a
-	// consolidation pass (R4.3 "memory references/version"): the resume
+	// consolidation pass ("memory references/version"): the resume
 	// point for bounded consolidation. Missing stream = nothing
 	// consolidated (-1).
 	MemoryCursors map[string]int64 `json:"memory_cursors,omitempty"`
 	Pending       *PendingDecision `json:"pending,omitempty"`
 	SleepUntil    *time.Time       `json:"sleep_until,omitempty"`
-	MemoryRef     string           `json:"memory_ref,omitempty"` // M4 hook (R4.2), unused in v1
+	MemoryRef     string           `json:"memory_ref,omitempty"` // carryover hook, unused in v1
 	ModelSettings ModelSettings    `json:"model_settings"`
 	UpdatedAt     time.Time        `json:"updated_at"`
 	SchemaVersion int              `json:"schema_version"`
 }
 
-// PendingDecision identifies in-progress work for crash recovery (R3.6,
-// R4.3). Stage EVENTS_READ with no DecisionID means the cycle was
+// PendingDecision identifies in-progress work for crash recovery. Stage EVENTS_READ with no DecisionID means the cycle was
 // interrupted before a decision existed; the interrupted LLM request may
-// be repeated on recovery (R4.3).
+// be repeated on recovery.
 type PendingDecision struct {
 	DecisionID string          `json:"decision_id,omitempty"`
 	ActionID   string          `json:"action_id,omitempty"`

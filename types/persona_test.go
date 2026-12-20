@@ -7,8 +7,8 @@ import (
 	"testing"
 )
 
-// W-01 regression: the persona loader picks up the decision-guidance
-// override (decision-guidance.md, R2.5) and still honors the legacy
+// Regression: the persona loader picks up the decision-guidance
+// override (decision-guidance.md) and still honors the legacy
 // DECISION.md name.
 func TestDecisionGuidanceOverrideLoad(t *testing.T) {
 	dir := t.TempDir()
@@ -61,7 +61,7 @@ func TestEmptyGuidanceIsNoOverride(t *testing.T) {
 	}
 }
 
-// W-01 regression: all personas in the repository load with a
+// Regression: all personas in the repository load with a
 // decision-guidance override, so the whisper invitation is durable and not
 // prompt-luck.
 func TestAllRepoPersonasLoadWithGuidance(t *testing.T) {

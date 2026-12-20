@@ -103,7 +103,7 @@ func TestEventsAreImmutable(t *testing.T) {
 }
 
 func TestListAfterOrdersBySeqNotListingOrder(t *testing.T) {
-	// R3.7: application ordering comes from stream_seq, never listing order.
+	// Application ordering comes from stream_seq, never listing order.
 	ctx := context.Background()
 	s, key := newStore(t)
 	// Commit out of order on disk (seqs 3, 1, 2).
@@ -134,7 +134,7 @@ func TestPrivateStreamLayout(t *testing.T) {
 	if err := s.Put(ctx, key, 1, types.Event{EventID: "evt-p", StreamSeq: 1}); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	// Layout: events/private/<recipient>/<seq>.json (R3.2).
+	// Layout: events/private/<recipient>/<seq>.json.
 	dir := s.Root() + "/sess-1/events/private/Bo"
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -194,7 +194,7 @@ func TestRecordsAndSessionConfig(t *testing.T) {
 		t.Fatalf("missing record err = %v, want ErrNotFound", err)
 	}
 
-	// Session config lives at <root>/<session>/session.json (R3.2).
+	// Session config lives at <root>/<session>/session.json.
 	has, err := r.HasSessionConfig(ctx)
 	if err != nil || has {
 		t.Fatalf("HasSessionConfig = %v, %v", has, err)

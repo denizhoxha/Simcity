@@ -150,7 +150,7 @@ func TestInterventionCanSetGoalButNotEndorse(t *testing.T) {
 }
 
 // Goal keys and endorsement keys wake EVERY agent regardless of state
-// subscriptions (R3.9 extension).
+// subscriptions.
 func TestGoalKeysWakeAllAgents(t *testing.T) {
 	ctx := context.Background()
 	zero := 0
@@ -216,7 +216,7 @@ func subGoalHub(t *testing.T, in *types.GoalInput) *world.Hub {
 // (and other ordinary punctuation), which the plain-key charset forbids.
 // The agent part of an endorsement key is matched by exact equality with
 // the caller's own agent ID, so it is exempt from the key charset — only
-// printability and the namespace rules apply (amendment A-10 / D-43).
+// printability and the namespace rules apply.
 func TestEndorsementKeyWithSpaceInAgentName(t *testing.T) {
 	in := types.GoalInput{
 		Key:              "decision",

@@ -10,7 +10,7 @@ import (
 	"corridor/world"
 )
 
-// M0 (design v2, owner decision 2): a private message commit writes a
+// A private message commit writes a
 // SENDER COPY to events/private-sent/<sender>/ carrying recipient, text,
 // causation and the original event's ID, with a deterministic event ID
 // derived from the action ID. The sender copy must not wake any agent,
@@ -60,16 +60,16 @@ func TestPrivateSentStreamCommit(t *testing.T) {
 		t.Fatalf("sender copy causation = %+v", pl.Causation)
 	}
 
-	// Access control (R2.7/T8 extended): only the sender may read its own
+	// Access control: only the sender may read its own
 	// private-sent stream; other agents and the recipients cannot.
 	if _, err := hub.ListEventsAfter(ctx, "Ada", types.PrivateSentStream("Ada"), 0, 0); err != nil {
 		t.Fatalf("sender cannot read own private-sent stream: %v", err)
 	}
 	if _, err := hub.ListEventsAfter(ctx, "Bo", types.PrivateSentStream("Ada"), 0, 0); err == nil {
-		t.Fatal("recipient Bo authorized to read Ada's private-sent stream (T8 violation)")
+		t.Fatal("recipient Bo authorized to read Ada's private-sent stream (privacy violation)")
 	}
 	if _, err := hub.ListEventsAfter(ctx, "Cy", types.PrivateSentStream("Ada"), 0, 0); err == nil {
-		t.Fatal("Cy authorized to read Ada's private-sent stream (T8 violation)")
+		t.Fatal("Cy authorized to read Ada's private-sent stream (privacy violation)")
 	}
 	// The sender copy is not in any agent's ReadUnread batches and not in
 	// the observer-only private index.
@@ -120,7 +120,7 @@ func TestPrivateSentCommitWakesNobody(t *testing.T) {
 	}
 }
 
-// R3.6/R3.12: a crash between the three commits of a private action is
+// A crash between the three commits of a private action is
 // repaired idempotently on restart, exactly like the historical
 // private-event + stub pair.
 func TestPrivateSentCrashRecoveryThreeWayCommit(t *testing.T) {
@@ -157,7 +157,7 @@ func TestPrivateSentCrashRecoveryThreeWayCommit(t *testing.T) {
 	// Restart over the same data dir, re-apply the same decision. The
 	// session ID is passed explicitly: session IDs are time-based with
 	// one-second resolution, and resuming without the ID can derive a
-	// different ID when the clock crosses a second (issue #6).
+	// different ID when the clock crosses a second.
 	hub2, _, err := world.BootstrapSession(ctx, world.BootstrapOptions{
 		DataDir: dir, SessionID: hub.SessionID(), Topic: "three-way crash",
 	}, queue.New())
@@ -261,7 +261,7 @@ func TestOldSessionWithoutSentStreamLoads(t *testing.T) {
 
 	// Resume with the created session's ID: without it, a second boundary
 	// between the two calls derives a different time-based session ID
-	// (issue #6, flaky "new session requires agents").
+	// (flaky "new session requires agents").
 	hub2, _, err := world.BootstrapSession(ctx, world.BootstrapOptions{DataDir: dir, SessionID: hub.SessionID(), Topic: "old session"}, queue.New())
 	if err != nil {
 		t.Fatalf("resume old session: %v", err)

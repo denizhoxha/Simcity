@@ -1,8 +1,8 @@
-// Package queue implements per-agent wake-up queues (R3.5, D5). Queues
+// Package queue implements per-agent wake-up queues. Queues
 // carry wake-up signals ONLY — never event content. Coalescing multiple
 // signals into one wake is an optimization that loses no durable content:
-// events live in the filesystem store (R3.2–R3.4), and recovery comes from
-// durable events plus persisted cursors (R3.3, R3.12).
+// events live in the filesystem store, and recovery comes from
+// durable events plus persisted cursors.
 package queue
 
 import (
@@ -11,17 +11,17 @@ import (
 )
 
 // Reason explains why an agent was woken. It is signal metadata, not event
-// content (R3.5).
+// content.
 type Reason string
 
 const (
-	ReasonEvent        Reason = "EVENT"         // an event was committed (R3.5, D1)
-	ReasonReconcile    Reason = "RECONCILE"     // startup reconciliation found unread events (R3.12)
-	ReasonSessionStart Reason = "SESSION_START" // session opening: autonomous initiation (R2.4)
-	ReasonSelf         Reason = "SELF"          // agent self-wake: consecutive cycle (R2.4) or retry backoff
+	ReasonEvent        Reason = "EVENT"         // an event was committed
+	ReasonReconcile    Reason = "RECONCILE"     // startup reconciliation found unread events
+	ReasonSessionStart Reason = "SESSION_START" // session opening: autonomous initiation
+	ReasonSelf         Reason = "SELF"          // agent self-wake: consecutive cycle or retry backoff
 )
 
-// WakeSignal is a content-free wake-up signal (R3.5). On wake, the agent
+// WakeSignal is a content-free wake-up signal. On wake, the agent
 // reads all relevant durable events after its persisted cursor and decides
 // on the freshest authorized state.
 type WakeSignal struct {
@@ -43,7 +43,7 @@ type AgentQueue interface {
 // Queue is the per-agent wake-up dispatcher.
 type Queue interface {
 	// Mark sets the agent's dirty flag. It returns false if a signal was
-	// already pending (coalesced, R3.5/D5). It never blocks. Coalescing
+	// already pending (coalesced). It never blocks. Coalescing
 	// never deletes or loses durable event content.
 	Mark(s WakeSignal) bool
 
@@ -79,7 +79,7 @@ func (a agentQueue) Pending() bool {
 }
 
 // New returns an in-memory wake-up queue. Channel capacity is 1 per agent:
-// structural debounce via coalescing (D5), not timer-based.
+// structural debounce via coalescing, not timer-based.
 func New() Queue {
 	return &memQueue{chans: map[string]chan WakeSignal{}}
 }
@@ -99,7 +99,7 @@ func (q *memQueue) Mark(s WakeSignal) bool {
 	case ch <- s:
 		return true
 	default:
-		return false // coalesced: a signal is already pending (R3.5)
+		return false // coalesced: a signal is already pending
 	}
 }
 

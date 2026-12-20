@@ -12,10 +12,10 @@ import (
 	"corridor/types"
 )
 
-// Cross-session carryover memory (design v2 M4, opt-in): the per-agent
+// Cross-session carryover memory (opt): the per-agent
 // append-only file <data-dir>/memory/<agent>/carryover.jsonl lives OUTSIDE
 // any one session and is written by the session-end consolidation pass.
-// All access is centralized here (R2.7, R5.1): an agent's code path can
+// All access is centralized here: an agent's code path can
 // only reach its OWN carryover through these methods, and anything
 // exported and re-imported passes the same checks.
 
@@ -29,7 +29,7 @@ func asDataRecords(store storage.Store) storage.DataRecords {
 // lastCarryoverVersion returns the memory_id of the last entry in the
 // agent's carryover file ("" when the file does not exist or is empty).
 // It is recorded in session.json at session start so runs are
-// independent and comparable (design v2 M4).
+// independent and comparable.
 func lastCarryoverVersion(dr storage.DataRecords, agentID string) (string, error) {
 	data, err := dr.ReadDataRecord("memory", agentID, "carryover.jsonl")
 	if err != nil {
@@ -58,8 +58,8 @@ func lastCarryoverVersion(dr storage.DataRecords, agentID string) (string, error
 }
 
 // AppendCarryover appends one carryover entry to the agent's
-// cross-session file. The world module is the single serialized writer
-// (R3.4, R6.3); the entry must be a valid carryover record.
+// cross-session file. The world module is the single serialized writer;
+// the entry must be a valid carryover record.
 func (h *Hub) AppendCarryover(ctx context.Context, agentID string, entry types.CarryoverEntry) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -84,7 +84,7 @@ func (h *Hub) AppendCarryover(ctx context.Context, agentID string, entry types.C
 }
 
 // ListCarryover returns the agent's carryover entries in append order.
-// An agent may read only its OWN carryover (R2.7); there is deliberately
+// An agent may read only its OWN carryover; there is deliberately
 // no observer view — the next session cannot read the old session's
 // private streams, so a carryover reference without the owning agent is
 // useless.
@@ -122,7 +122,7 @@ func (h *Hub) ListCarryover(ctx context.Context, agentID string) ([]types.Carryo
 }
 
 // CarryoverEnabled reports whether the durable session config opted into
-// cross-session memory (design v2 M4).
+// cross-session memory.
 func (h *Hub) CarryoverEnabled() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()

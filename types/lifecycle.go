@@ -1,13 +1,13 @@
 package types
 
-// SessionState is the session lifecycle state (R2.8).
+// SessionState is the session lifecycle state.
 //
 //	RUNNING -> PAUSED -> RUNNING
 //	RUNNING -> COMPLETED
 //	PAUSED  -> COMPLETED (operator-initiated)
 //
 // Transitions are recorded as durable lifecycle events; recovery re-enters
-// the documented state and resumes from persisted progress (R6.1).
+// the documented state and resumes from persisted progress.
 type SessionState string
 
 const (
@@ -16,7 +16,7 @@ const (
 	SessionCompleted SessionState = "COMPLETED"
 )
 
-// ValidSessionTransition enforces the R2.8 state machine.
+// ValidSessionTransition enforces the session state machine.
 func ValidSessionTransition(from, to SessionState) bool {
 	switch from {
 	case SessionRunning:
@@ -28,12 +28,12 @@ func ValidSessionTransition(from, to SessionState) bool {
 	}
 }
 
-// AgentState is the agent lifecycle state (R2.9).
+// AgentState is the agent lifecycle state.
 //
 //	ACTIVE:  running decision cycles.
 //	WAITING: voluntarily suspended (wait/timed sleep); woken by relevant events.
-//	STOPPED: agent-decided termination (R6.2). Terminal.
-//	FAILED:  terminal after bounded retry exhaustion (R6.1); requires
+//	STOPPED: agent-decided termination. Terminal.
+//	FAILED:  terminal after bounded retry exhaustion; requires
 //	         inspection, does not silently resume.
 type AgentState string
 
@@ -44,7 +44,7 @@ const (
 	AgentFailed  AgentState = "FAILED"
 )
 
-// ValidAgentTransition enforces the R2.9 state machine. STOPPED and
+// ValidAgentTransition enforces the agent state machine. STOPPED and
 // FAILED are terminal. A WAITING agent does not prevent session completion.
 func ValidAgentTransition(from, to AgentState) bool {
 	switch from {
@@ -57,10 +57,10 @@ func ValidAgentTransition(from, to AgentState) bool {
 	}
 }
 
-// AgentTerminal reports whether the state is terminal (R2.9).
+// AgentTerminal reports whether the state is terminal.
 func (s AgentState) AgentTerminal() bool { return s == AgentStopped || s == AgentFailed }
 
-// ProcessingStage is the durable crash-safe processing lifecycle (R3.6):
+// ProcessingStage is the durable crash-safe processing lifecycle:
 //
 //	EVENTS_READ -> DECISION_CREATED -> DECISION_PERSISTED
 //	-> ACTION_APPLIED -> CURSOR_ADVANCED
@@ -88,8 +88,8 @@ func (s ProcessingStage) Rank() int { return stageOrder[s] }
 // AtLeast reports whether s is at or past other in the lifecycle.
 func (s ProcessingStage) AtLeast(other ProcessingStage) bool { return s.Rank() >= other.Rank() }
 
-// Budgets are session execution budgets (R5.6). They are enforced, not
-// advisory: exhausting a budget triggers the safety cap (R6.2). Zero means
+// Budgets are session execution budgets. They are enforced, not
+// advisory: exhausting a budget triggers the safety cap. Zero means
 // unlimited for that quantity.
 type Budgets struct {
 	MaxLLMCalls     int     `json:"max_llm_calls"`
@@ -99,7 +99,7 @@ type Budgets struct {
 }
 
 // ModelSettings are the per-agent model configuration captured in
-// checkpoints (R4.3) and session config.
+// checkpoints and session config.
 type ModelSettings struct {
 	Model         string  `json:"model"`
 	Temperature   float64 `json:"temperature"`

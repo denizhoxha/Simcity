@@ -2,7 +2,7 @@ package agents
 
 import "unicode/utf8"
 
-// EstimateTokens is THE token estimator of the codebase (design v2 M1):
+// EstimateTokens is THE token estimator of the codebase:
 // a simple stdlib rule, documented here and used everywhere — prompt
 // budgets, section shares, retrieval scoring and consolidation triggers
 // all call this one function. Rule: one token per 4 bytes of UTF-8 text

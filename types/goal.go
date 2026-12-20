@@ -1,9 +1,8 @@
 package types
 
-// Goal-based session ending (local-docs/goal_based_ending_spec.md,
-// owner decisions 2026-12-20): an optional session goal — a condition on
+// Goal-based session ending: an optional session goal — a condition on
 // world state — is the third ending condition next to "all agents stopped"
-// and a budget cap (R6.2 extension, amendment A-09).
+// and a budget cap.
 
 import (
 	"bytes"
@@ -14,8 +13,8 @@ import (
 
 // EndorseSeparator is the reserved endorsement namespace separator: an
 // endorsement key is "<goal key>/endorse/<agent name>". The change_state
-// key charset was extended with "/" for exactly this namespace (R2.3
-// extension, amendment A-10); goal keys themselves may not contain "/".
+// key charset was extended with "/" for exactly this namespace;
+// goal keys themselves may not contain "/".
 const EndorseSeparator = "/endorse/"
 
 // EndorseAll and EndorseMajority are the named endorsement resolutions.
@@ -49,8 +48,8 @@ type GoalInput struct {
 	EndorsementsSpec string // "", "all", "majority", or a number; "" = default (majority)
 	EndorsementsNum  int    // explicit number (alternative to the spec string)
 	HoldEvents       int
-	ClosingTurns     *int  // nil = default 1 (owner decision 3)
-	Visible          *bool // nil = default true (owner decision 4)
+	ClosingTurns     *int  // nil = default 1
+	Visible          *bool // nil = default true
 }
 
 // EndorsementKey returns the reserved endorsement key of an agent for a
@@ -125,7 +124,7 @@ func goalConditionCount(equals json.RawMessage, oneOf []json.RawMessage, exists 
 	return n
 }
 
-// Resolve applies the owner defaults (endorsements: majority,
+// Resolve applies the defaults (endorsements: majority,
 // closing_turns: 1, hold_events: 0, visible: true) and validates the
 // result against the session's agent list.
 func (in GoalInput) Resolve(agents []string) (GoalConfig, error) {
@@ -157,7 +156,7 @@ func (in GoalInput) Resolve(agents []string) (GoalConfig, error) {
 
 // ResolveEndorsements resolves the endorsement count: an explicit number
 // wins; otherwise the spec ("all", "majority" or a number string; empty =
-// the owner default majority).
+// the default, majority).
 func ResolveEndorsements(spec string, explicit int, agents []string) (int, error) {
 	if explicit > 0 {
 		return explicit, nil
@@ -265,7 +264,7 @@ func ParseGoalInput(data []byte) (GoalInput, error) {
 	spec = strings.Trim(spec, "\"")
 	switch spec {
 	case "":
-		// default: majority (owner decision 2)
+		// default: majority
 	case EndorseAll, EndorseMajority:
 		in.EndorsementsSpec = spec
 	default:
