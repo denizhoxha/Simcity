@@ -90,9 +90,9 @@ func main() {
 			Legacy:      *probeLegacy,
 		}
 		if *probeTotal > 0 {
-			ovr := agents.DefaultPromptBudget()
-			ovr.TotalTokens = *probeTotal
-			opts.BudgetOverride = &ovr
+			// Patch ONLY the total: the session's own shares and weights
+			// stay in force (issue #2).
+			opts.TotalTokensOverride = *probeTotal
 		}
 		if *probeLLM {
 			opts.LLM = llm.NewOpenAI(llm.Config{

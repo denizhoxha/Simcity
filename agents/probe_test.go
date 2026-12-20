@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"corridor/agents"
 	"corridor/llm"
@@ -271,6 +272,113 @@ func itoaStr(n int) string {
 		n /= 10
 	}
 	return string(b)
+}
+
+// Issue #2: under a binding budget the private section renders marked
+// excerpts of the candidates that do not fit as full text; the report
+// counts full / excerpt / missing per class (recall stays full-text
+// only), and probing the same session twice is deterministic.
+func TestRecallProbeExcerptFallback(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	pb := agents.DefaultPromptBudget()
+	pb.TotalTokens = 2000
+	hub, _, err := world.BootstrapSession(ctx, world.BootstrapOptions{
+		DataDir: dir, Topic: "excerpt fixture", Agents: []string{"Ada", "Bo"},
+		PrivateChannel: true, PromptBudget: pb,
+	}, queue.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply := func(agent string, action types.Action) {
+		t.Helper()
+		d := types.Decision{
+			DecisionID: types.NewDecisionID(), ActionID: types.NewActionID(),
+			SessionID: hub.SessionID(), AgentID: agent, Action: action,
+			Stage: types.StageDecisionPersisted,
+		}
+		if _, err := hub.ApplyDecision(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One huge private note that cannot fit the private section as full
+	// text under any order, two small ones that do, and public chatter
+	// over its share (so the shares really are redistributed to private).
+	apply("Ada", types.Action{SchemaVersion: 1, Action: types.ActionNote, To: "Bo", Text: strings.Repeat("The generators plan is confirmed for tonight and the corridor should take note. ", 45)})
+	apply("Ada", types.Action{SchemaVersion: 1, Action: types.ActionNote, To: "Bo", Text: "short line one for the record"})
+	apply("Ada", types.Action{SchemaVersion: 1, Action: types.ActionNote, To: "Bo", Text: "short line two for the record"})
+	for i := 0; i < 3; i++ {
+		apply("Bo", types.Action{SchemaVersion: 1, Action: types.ActionSay, Text: "Public position " + itoaStr(i) + ": " + strings.Repeat("the coalition needs a stable budget path through the winter. ", 12)})
+	}
+
+	opts := agents.ProbeOptions{
+		DataDir: dir, SessionID: hub.SessionID(), Personas: personas("Ada", "Bo"),
+		Agent: "Bo",
+	}
+	rep1, err := agents.RunProbe(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep1.Received.Total != 3 {
+		t.Fatalf("received total = %+v, want 3", rep1.Received)
+	}
+	acct := rep1.Received.Present + rep1.Received.Excerpt + len(rep1.Received.Missing)
+	if acct != rep1.Received.Total {
+		t.Fatalf("received accounting = %d full + %d excerpt + %d missing, want %d", rep1.Received.Present, rep1.Received.Excerpt, len(rep1.Received.Missing), rep1.Received.Total)
+	}
+	if rep1.Received.Excerpt < 1 {
+		t.Fatalf("no excerpt rendered under a binding budget: %+v", rep1.Received)
+	}
+	if rep1.Received.Present < 1 {
+		t.Fatalf("no full text rendered: %+v", rep1.Received)
+	}
+	if rep1.Received.Recall != float64(rep1.Received.Present)/3 {
+		t.Fatalf("recall = %v, want the full-text-only ratio %v", rep1.Received.Recall, float64(rep1.Received.Present)/3)
+	}
+
+	// Determinism: the same inputs give identical prompt size and
+	// identical breakdowns.
+	rep2, err := agents.RunProbe(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j1, _ := json.Marshal(rep1)
+	j2, _ := json.Marshal(rep2)
+	s1 := strings.ReplaceAll(string(j1), rep1.GeneratedAt.Format(time.RFC3339Nano), "")
+	s2 := strings.ReplaceAll(string(j2), rep2.GeneratedAt.Format(time.RFC3339Nano), "")
+	if s1 != s2 {
+		t.Fatalf("probe not deterministic:\n%s\n%s", s1, s2)
+	}
+}
+
+// -probe-total-tokens changes ONLY the total: the session's own shares
+// and weights stay in force (issue #2).
+func TestProbeTotalOverrideKeepsSessionShares(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	pb := agents.DefaultPromptBudget()
+	pb.TotalTokens = 3000
+	pb.PrivateShare = 0.44
+	hub, _, err := world.BootstrapSession(ctx, world.BootstrapOptions{
+		DataDir: dir, SessionID: "", Topic: "share fixture", Agents: []string{"Ada", "Bo"},
+		PrivateChannel: true, PromptBudget: pb,
+	}, queue.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := agents.RunProbe(ctx, agents.ProbeOptions{
+		DataDir: dir, SessionID: hub.SessionID(), Personas: personas("Ada", "Bo"),
+		Agent: "Bo", TotalTokensOverride: 6000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Budget.TotalTokens != 6000 {
+		t.Fatalf("budget total = %d, want the override 6000", rep.Budget.TotalTokens)
+	}
+	if rep.Budget.PrivateShare != 0.44 || rep.Budget.PublicShare != pb.PublicShare {
+		t.Fatalf("session shares not kept: %+v", rep.Budget)
+	}
 }
 
 // TestRecallProbeAddressedByNameFirstOrLast proves the probe's addressed

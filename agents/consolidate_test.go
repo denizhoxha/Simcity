@@ -57,13 +57,16 @@ type consolFake struct {
 	dbg          []string
 
 	// Deterministic ordering gate: gateCh closes when this fake answers
-	// its FIRST consolidation request; gateOn, when set, blocks this
-	// fake's decisions after the first until that channel closes. Tests
-	// use it to order "agent A consolidates" before "agent B keeps
-	// talking", so end-pass windows are non-empty deterministically.
+	// its gateAt-th consolidation request (default 1); gateOn, when set,
+	// blocks this fake's decisions with dseq >= gateFrom until that
+	// channel closes. Tests use it to order consolidations against the
+	// other agent's decisions, so windows and prompt renders are
+	// deterministic.
 	gateCh   chan struct{}
 	gateOnce sync.Once
 	gateOn   chan struct{}
+	gateFrom int // decisions at index >= gateFrom wait on gateOn
+	gateAt   int // gateCh closes on this consolidation number (0 = 1)
 
 	// Carryover distillation (issue #8).
 	// distillCalls counts the carryover-distillation requests answered.
@@ -134,11 +137,13 @@ func (f *consolFake) Complete(ctx context.Context, system, user string) (*llm.Re
 	}
 	if strings.Contains(user, agents.ConsolidationMarker) {
 		f.consCalls++
-		f.gateOnce.Do(func() {
-			if f.gateCh != nil {
-				close(f.gateCh)
-			}
-		})
+		at := f.gateAt
+		if at <= 0 {
+			at = 1
+		}
+		if f.gateCh != nil && f.consCalls >= at {
+			f.gateOnce.Do(func() { close(f.gateCh) })
+		}
 		f.inputChars += len(user)
 		var ids []string
 		var noteIDs []string
@@ -210,9 +215,9 @@ func (f *consolFake) Complete(ctx context.Context, system, user string) (*llm.Re
 		}
 		return &llm.Result{Content: content, Usage: llm.Usage{InputTokens: len(user) / 4, OutputTokens: len(content) / 4}, Latency: time.Millisecond, Model: "fake"}, nil
 	}
-	if f.gateOn != nil && f.dseq > 0 {
-		// Order decisions after the first behind the other agent's first
-		// consolidation (test gate); never deadlock: honour ctx.
+	if f.gateOn != nil && f.dseq >= f.gateFrom {
+		// Order decisions behind the other agent's consolidation (test
+		// gate); never deadlock: honour ctx.
 		select {
 		case <-f.gateOn:
 		case <-ctx.Done():
@@ -289,6 +294,26 @@ func memoryEntries(t *testing.T, r *agents.Runner, agent string) []types.MemoryE
 		t.Fatal(err)
 	}
 	return entries
+}
+
+// longNote is traffic long enough that the section demand exceeds even
+// the redistributed budget: the in-cycle consolidation trigger (overflow
+// above the threshold) stays deterministic under share redistribution
+// (issue #2).
+func longNote() string {
+	return strings.Repeat("The corridor phase is recorded for the record. ", 15)
+}
+
+// privNote is private traffic for the same purpose on the private side.
+func privNote(n int) string {
+	return fmt.Sprintf("Private line %d: ", n) + strings.Repeat("budget pressure. ", 20)
+}
+
+// bigNote is the supersession fixture's public traffic: large enough that
+// the public section overflows even after unused shares are redistributed
+// to it (issue #2), on every wake once the first messages exist.
+func bigNote() string {
+	return strings.Repeat("The corridor phase is recorded for the record. ", 25)
 }
 
 // The trigger fires only above the configured threshold, at most one
@@ -373,8 +398,8 @@ func TestConsolidatedNotesRenderInPrompt(t *testing.T) {
 	pb.PublicShare = 0.1
 	pb.NotesShare = 0.5
 	pb.CarryoverShare = 0.1
-	ada := &consolFake{decisions: []string{sayAction("first"), sayAction("second"), waitAction(60000)}, summary: summary}
-	bo := &consolFake{decisions: []string{sayAction("ack"), waitAction(60000)}}
+	ada := &consolFake{decisions: []string{sayAction("first " + longNote()), sayAction("second " + bigNote()), waitAction(60000)}, summary: summary}
+	bo := &consolFake{decisions: []string{sayAction("ack " + bigNote()), waitAction(60000)}}
 	r := newConsolRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, pb, nil)
 	if err := runWithTimeout(t, r, 30*time.Second); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -566,24 +591,36 @@ func TestSessionEndConsolidationPass(t *testing.T) {
 func TestConsolidationSupersessionReachable(t *testing.T) {
 	dir := t.TempDir()
 	pb := agents.DefaultPromptBudget()
-	pb.TotalTokens = 700
+	// The system prompt alone is ~560 tokens: a 700-token total leaves no
+	// room for the notes section, so this fixture uses a total where the
+	// trigger still overflows AND a consolidated note fits its share.
+	pb.TotalTokens = 1400
 	pb.ConsolidateAbove = 5
 	pb.PrivateShare = 0.3
 	pb.PublicShare = 0.1
 	pb.NotesShare = 0.5
 	pb.CarryoverShare = 0.1
 	ada := &consolFake{
-		decisions:       []string{sayAction("alpha"), waitAction(60000), waitAction(60000), waitAction(60000)},
+		decisions:       []string{sayAction("alpha " + bigNote()), waitAction(60000), waitAction(60000), waitAction(60000), waitAction(60000)},
 		numberedSummary: true,
 		supFirstCurrent: true,
 		gateCh:          make(chan struct{}),
+		gateAt:          2, // the gate closes on Ada's SECOND consolidation
 	}
-	// Bo keeps talking only after Ada's first consolidation, so the
-	// second consolidation always has a non-empty window (deterministic
-	// under -race): the end pass or a later cycle both supersede.
+	// Deterministic ordering: Bo's messages wake Ada's cycles (overflow
+	// is certain under the tiny budget); his stop waits until her second
+	// consolidation — which supersedes the first note and renders in her
+	// rebuilt decision prompt.
 	bo := &consolFake{
-		decisions: []string{sayAction("ack"), sayAction("second"), stopAction()},
-		gateOn:    ada.gateCh,
+		decisions: []string{
+			noteAction("Ada", privNote(1)),
+			sayAction("ack " + bigNote()),
+			noteAction("Ada", privNote(2)),
+			sayAction("second " + bigNote()),
+			stopAction(),
+		},
+		gateOn:   ada.gateCh,
+		gateFrom: 4,
 	}
 	r := newConsolRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, pb, nil)
 	if err := runWithTimeout(t, r, 30*time.Second); err != nil {

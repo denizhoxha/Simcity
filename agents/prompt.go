@@ -67,6 +67,7 @@ func (a *Agent) systemPrompt() string {
 	b.WriteString("- wait: suspend yourself. sleep_ms is optional (0 = you may be cycled again immediately; a positive value sleeps that many milliseconds). Relevant events wake you early.\n")
 	b.WriteString("- stop: end your participation in this session.\n\n")
 	b.WriteString("You may initiate the conversation without being addressed. You may also run consecutive cycles.\n")
+	b.WriteString("Keep your messages short so they fit everyone's context: aim for public messages under about 120 words and private messages under about 80.\n")
 	b.WriteString("You know your own dossier and the observable world. You do NOT know other agents' private notes or dossiers; never invent or reveal them.\n")
 	b.WriteString("\n")
 	b.WriteString("Prompt items carry an origin label. [witnessed]: a raw event you were authorized to see — it records that something was said, NOT that it is true. [ratified]: the room's recorded state; only change_state alters it. [inferred]: your own model-produced notes — they may be wrong.\n")
@@ -174,6 +175,17 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 
 	trigSet := TriggerTermSet(a.id, a.hub.Config().Agents, stateKeys(snap), s.Triggers)
 
+	// --- candidate sets, computed once: the section budgets are allocated
+	//     against their DEMAND first (issue #2). -----------------------------
+	pubCands := PublicCandidates(s.Digest)
+	privCands := PrivateCandidates(s.Recv, s.Sent)
+	noteEntries := a.currentNoteEntries(ctx)
+	demandNotes := 0
+	for _, e := range noteEntries {
+		line := labelLine(types.OriginInferred, "- "+e.Summary+" (note "+e.MemoryID+")")
+		demandNotes += EstimateTokens(line)
+	}
+
 	fixed := EstimateTokens(head.String()) + s.SysTokens
 	avail := pb.TotalTokens - fixed - newTokens
 	var remainder int
@@ -213,16 +225,15 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		remainder = avail
 	}
 
-	privateBudget := int(pb.PrivateShare * float64(remainder))
-	publicBudget := int(pb.PublicShare * float64(remainder))
-	notesBudget := int(pb.NotesShare * float64(remainder))
+	privateBudget, publicBudget, notesBudget := allocateBudgetShares(pb, remainder, demandOfCandidates(privCands), demandOfCandidates(pubCands), demandNotes)
 
-	// --- public conversation (budget-driven; M1 selection on overflow) ----
+	// --- public conversation (budget-driven; M1 selection on overflow;
+	//     marked excerpts of the best non-fitting candidates with what is
+	//     left of the section's budget — issue #2) --------------------------
 	var b strings.Builder
 	b.WriteString(head.String())
 	b.WriteString("## Public conversation (recent)\n")
-	pubCands := PublicCandidates(s.Digest)
-	selectedPublic := selectWithinBudget(a.id, pb, pubCands, trigSet, publicBudget)
+	selectedPublic, rankedPublic, _ := selectDetailed(a.id, pb, pubCands, trigSet, publicBudget)
 	pubKeep := eventSet(selectedPublic)
 	renderedPublic := 0
 	pubTokens := 0
@@ -232,6 +243,11 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 			renderedPublic++
 			pubTokens += EstimateTokens(c.Line)
 		}
+	}
+	pubExcerpts := renderExcerpts(&b, rankedPublic, pubKeep, pubTokens, publicBudget)
+	renderedPublic += pubExcerpts
+	if renderedPublic == 0 {
+		b.WriteString("(nothing yet — the session may be opening; you may initiate)\n")
 	}
 	if renderedPublic == 0 {
 		b.WriteString("(nothing yet — the session may be opening; you may initiate)\n")
@@ -251,12 +267,12 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	//     sent private messages. Only this agent's streams are read (R2.7);
 	//     a session created before the sender-copy stream existed simply has
 	//     no sent entries — not an error. ------------------------------------
-	a.renderPrivateExchanges(&b, s, pb, trigSet, privateBudget)
+	a.renderPrivateExchanges(&b, s, pb, trigSet, privCands, privateBudget)
 
 	// --- consolidated notes (design v2 M2): the agent's OWN memory index,
 	//     rendered with the inferred label within its budget share. Only
 	//     the owning agent reads its index (R2.7). ---------------------------
-	a.renderNotes(&b, ctx, notesBudget)
+	a.renderNotes(&b, noteEntries, notesBudget)
 
 	// --- carryover memory (design v2 M4, opt-in): the agent's OWN
 	//     cross-session entries, rendered with the inferred label within
@@ -364,17 +380,13 @@ func cutSummaryToRunes(s string, n int) string {
 	return strings.TrimRight(string(r), " ,;:.") + " […]"
 }
 
-// renderNotes renders the agent's own consolidated memory (design v2
-// M2): "## Your own notes (may be wrong)", inferred label, within the
-// notes budget share. Superseded entries are hidden but never deleted
-// (supersede-with-reference). Only the owning agent's index is read.
-func (a *Agent) renderNotes(b *strings.Builder, ctx context.Context, budget int) {
-	b.WriteString("## Your own notes (may be wrong)\n")
+// currentNoteEntries returns the agent's non-superseded memory entries in
+// append order (the render order of the notes section). Only the owning
+// agent's index is read (R2.7).
+func (a *Agent) currentNoteEntries(ctx context.Context) []types.MemoryEntry {
 	entries, err := a.hub.ListMemories(ctx, a.id)
-	if err != nil || len(entries) == 0 {
-		b.WriteString("(no notes yet)\n")
-		b.WriteByte('\n')
-		return
+	if err != nil {
+		return nil
 	}
 	superseded := map[string]bool{}
 	for _, e := range entries {
@@ -382,13 +394,31 @@ func (a *Agent) renderNotes(b *strings.Builder, ctx context.Context, budget int)
 			superseded[e.Supersedes] = true
 		}
 	}
+	var out []types.MemoryEntry
+	for _, e := range entries {
+		if !superseded[e.MemoryID] {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// renderNotes renders the agent's own consolidated memory (design v2
+// M2): "## Your own notes (may be wrong)", inferred label, within the
+// notes budget share. Superseded entries are hidden but never deleted
+// (supersede-with-reference); the caller passes the current (non-
+// superseded) entries so the demand estimate and the render agree.
+func (a *Agent) renderNotes(b *strings.Builder, entries []types.MemoryEntry, budget int) {
+	b.WriteString("## Your own notes (may be wrong)\n")
+	if len(entries) == 0 {
+		b.WriteString("(no notes yet)\n")
+		b.WriteByte('\n')
+		return
+	}
 	used := 0
 	rendered := 0
 	omitted := 0
 	for _, e := range entries {
-		if superseded[e.MemoryID] {
-			continue
-		}
 		line := labelLine(types.OriginInferred, "- "+e.Summary+" (note "+e.MemoryID+")")
 		toks := EstimateTokens(line)
 		if used+toks > budget {
@@ -424,10 +454,9 @@ func stateKeys(snap map[string]world.StateView) []string {
 	return keys
 }
 
-func (a *Agent) renderPrivateExchanges(b *strings.Builder, s promptSections, pb types.PromptBudgetConfig, trigSet map[string]struct{}, budget int) {
+func (a *Agent) renderPrivateExchanges(b *strings.Builder, s promptSections, pb types.PromptBudgetConfig, trigSet map[string]struct{}, cands []retrievalCandidate, budget int) {
 	b.WriteString("## Your private exchanges\n")
-	cands := PrivateCandidates(s.Recv, s.Sent)
-	selected := selectWithinBudget(a.id, pb, cands, trigSet, budget)
+	selected, ranked, _ := selectDetailed(a.id, pb, cands, trigSet, budget)
 	keep := eventSet(selected)
 	rendered := false
 	privTokens := 0
@@ -438,15 +467,23 @@ func (a *Agent) renderPrivateExchanges(b *strings.Builder, s promptSections, pb 
 			privTokens += EstimateTokens(c.Line)
 		}
 	}
+	// Excerpt fallback (issue #2): what is left of the section's budget
+	// goes to marked excerpts of the best-scoring candidates that did not
+	// fit as full text. Full-text lines are never replaced. Excerpts do
+	// NOT reduce the overflow stat: the full text is still not fitted,
+	// which is what the consolidation trigger measures.
+	fullTokens := privTokens
+	privExcerpts := renderExcerpts(b, ranked, keep, privTokens, budget)
 	if s.StatsOut != nil {
 		total := 0
 		for _, c := range cands {
 			total += EstimateTokens(c.Line)
 		}
-		s.StatsOut.OverflowTokens += total - privTokens
+		s.StatsOut.OverflowTokens += total - fullTokens
 		s.StatsOut.RetrievalCandidates += len(cands)
 		s.StatsOut.RetrievalSelected += len(selected)
 	}
+	rendered = rendered || privExcerpts > 0
 	if !rendered {
 		if len(cands) == 0 {
 			b.WriteString("(no private messages yet)\n")
@@ -457,6 +494,124 @@ func (a *Agent) renderPrivateExchanges(b *strings.Builder, s promptSections, pb 
 		b.WriteString("These exchanges are private to you. Never quote their text verbatim in the public conversation.\n")
 	}
 	b.WriteByte('\n')
+}
+
+// allocateBudgetShares splits the remainder among the three selection
+// sections (issue #2): each takes min(its share, its demand); the tokens
+// a section does not need are released and given to the over-demand
+// sections in the order private, public, notes (private first when both
+// compete). Carryover is NOT part of the redistribution — it keeps its
+// share and cap. Deterministic for the same inputs.
+func allocateBudgetShares(pb types.PromptBudgetConfig, remainder, demandPrivate, demandPublic, demandNotes int) (priv, pub, notes int) {
+	priv = int(pb.PrivateShare * float64(remainder))
+	pub = int(pb.PublicShare * float64(remainder))
+	notes = int(pb.NotesShare * float64(remainder))
+	released := 0
+	if demandPrivate < priv {
+		released += priv - demandPrivate
+		priv = demandPrivate
+	}
+	if demandPublic < pub {
+		released += pub - demandPublic
+		pub = demandPublic
+	}
+	if demandNotes < notes {
+		released += notes - demandNotes
+		notes = demandNotes
+	}
+	give := func(alloc *int, demand int) {
+		if released <= 0 || demand <= *alloc {
+			return
+		}
+		extra := demand - *alloc
+		if extra > released {
+			extra = released
+		}
+		*alloc += extra
+		released -= extra
+	}
+	give(&priv, demandPrivate)
+	give(&pub, demandPublic)
+	give(&notes, demandNotes)
+	return priv, pub, notes
+}
+
+func demandOfCandidates(cands []retrievalCandidate) int {
+	total := 0
+	for _, c := range cands {
+		total += EstimateTokens(c.Line)
+	}
+	return total
+}
+
+// ExcerptChars is the text length of the excerpt fallback (issue #2).
+const ExcerptChars = 240
+
+// excerptMarker marks a rendered excerpt; the recall probe counts it.
+const excerptMarker = "[excerpt, full text omitted]"
+
+// renderExcerpts appends marked excerpts of the highest-ranked candidates
+// that did NOT fit as full text, within the section's remaining budget
+// (issue #2). Excerpts are capped at ExcerptChars, cut at a word
+// boundary, labelled witnessed like full-text lines. Full-text lines are
+// never replaced. Returns the number of excerpts rendered.
+func renderExcerpts(b *strings.Builder, ranked []retrievalCandidate, keep map[string]bool, used, budget int) int {
+	n := 0
+	for _, c := range ranked {
+		if keep[c.Event.EventID] {
+			continue
+		}
+		line, ok := excerptLine(c.Event)
+		if !ok {
+			continue
+		}
+		labelled := labelLine(types.OriginWitnessed, line)
+		toks := EstimateTokens(labelled)
+		if used+toks > budget {
+			continue
+		}
+		b.WriteString(labelled + "\n")
+		used += toks
+		n++
+	}
+	return n
+}
+
+// excerptLine renders the marked-excerpt line for one event: the same
+// header as the full-text line, the first ExcerptChars of the message
+// text cut at a word boundary, and the marker. Events without decodable
+// text get no excerpt.
+func excerptLine(ev types.Event) (string, bool) {
+	text, ok := eventPayloadText(ev)
+	if !ok || strings.TrimSpace(text) == "" {
+		return "", false
+	}
+	head := fmt.Sprintf("- [%s#%d] %s %s", ev.StreamID, ev.StreamSeq, ev.Actor, ev.EventType)
+	cut := text
+	if r := []rune(cut); len(r) > ExcerptChars {
+		cut = string(r[:ExcerptChars])
+		if i := lastSpaceIndex([]rune(cut)); i > ExcerptChars/2 {
+			cut = string([]rune(cut)[:i])
+		}
+		cut = strings.TrimRight(cut, " ,;:.")
+	}
+	return head + ": " + cut + " " + excerptMarker, true
+}
+
+// eventPayloadText decodes the message text of a conversation event.
+func eventPayloadText(ev types.Event) (string, bool) {
+	switch ev.EventType {
+	case types.EventMessage:
+		pl, err := types.DecodeMessage(ev.Payload)
+		return pl.Text, err == nil
+	case types.EventPrivateNote, types.EventPrivateWhisper:
+		pl, err := types.DecodePrivateNote(ev.Payload)
+		return pl.Text, err == nil
+	case types.EventPrivateNoteSent, types.EventPrivateWhisperSent:
+		pl, err := types.DecodePrivateSent(ev.Payload)
+		return pl.Text, err == nil
+	}
+	return "", false
 }
 
 // newEventEntry is one rendered post-cursor event.

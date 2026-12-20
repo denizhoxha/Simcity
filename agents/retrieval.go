@@ -275,8 +275,21 @@ func relevanceScore(candTerms, trigTerms map[string]struct{}) float64 {
 // exceeds the budget is skipped, never truncated. budgetTokens <= 0
 // selects nothing.
 func selectWithinBudget(agent string, pb types.PromptBudgetConfig, cands []retrievalCandidate, trigTerms map[string]struct{}, budgetTokens int) []types.Event {
-	if budgetTokens <= 0 || len(cands) == 0 {
-		return nil
+	selected, _, _ := selectDetailed(agent, pb, cands, trigTerms, budgetTokens)
+	return selected
+}
+
+// selectDetailed is selectWithinBudget plus the pieces the excerpt
+// fallback needs (issue #2): the candidates in SELECTION (score) order
+// and the tokens the full-text selection consumed. Selection itself is
+// unchanged: skip-don't-truncate over score-ordered candidates, ties
+// broken by stream then sequence (deterministic).
+func selectDetailed(agent string, pb types.PromptBudgetConfig, cands []retrievalCandidate, trigTerms map[string]struct{}, budgetTokens int) (selected []types.Event, ranked []retrievalCandidate, used int) {
+	if len(cands) == 0 {
+		return nil, nil, 0
+	}
+	if budgetTokens <= 0 {
+		return nil, append([]retrievalCandidate{}, cands...), 0
 	}
 	total := 0
 	for _, c := range cands {
@@ -287,7 +300,7 @@ func selectWithinBudget(agent string, pb types.PromptBudgetConfig, cands []retri
 		for _, c := range cands {
 			out = append(out, c.Event)
 		}
-		return out
+		return out, append([]retrievalCandidate{}, cands...), total
 	}
 	// Max seq per stream for sequence-distance recency.
 	maxSeq := map[types.StreamID]int64{}
@@ -318,7 +331,7 @@ func selectWithinBudget(agent string, pb types.PromptBudgetConfig, cands []retri
 		return a.StreamSeq < b.StreamSeq
 	})
 	picked := map[int]bool{}
-	used := 0
+	used = 0
 	for _, s := range scores {
 		toks := EstimateTokens(cands[s.idx].Line)
 		if used+toks > budgetTokens {
@@ -327,11 +340,15 @@ func selectWithinBudget(agent string, pb types.PromptBudgetConfig, cands []retri
 		used += toks
 		picked[s.idx] = true
 	}
-	out := make([]types.Event, 0, len(picked))
+	ranked = make([]retrievalCandidate, 0, len(cands))
+	for _, s := range scores {
+		ranked = append(ranked, cands[s.idx])
+	}
+	selected = make([]types.Event, 0, len(picked))
 	for i, c := range cands { // sequence order
 		if picked[i] {
-			out = append(out, c.Event)
+			selected = append(selected, c.Event)
 		}
 	}
-	return out
+	return selected, ranked, used
 }

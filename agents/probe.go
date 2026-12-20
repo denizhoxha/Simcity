@@ -38,14 +38,21 @@ type ProbeOptions struct {
 	// BudgetOverride optionally replaces the session's prompt budget
 	// config (observer experiments: e.g. recency-only weights).
 	BudgetOverride *types.PromptBudgetConfig
+	// TotalTokensOverride changes ONLY the total budget: the shares and
+	// weights stay the session's own (issue #2). Ignored when
+	// BudgetOverride is set.
+	TotalTokensOverride int
 }
 
-// ProbeBreakdown is recall for one event class.
+// ProbeBreakdown is recall for one event class. Recall counts FULL TEXT
+// presence only; events that render only as a marked excerpt (issue #2)
+// are counted separately and never in Recall.
 type ProbeBreakdown struct {
 	Total   int      `json:"total"`
-	Present int      `json:"present"`
-	Recall  float64  `json:"recall"`
-	Missing []string `json:"missing,omitempty"` // event IDs whose text is absent
+	Present int      `json:"present"`           // full text present
+	Excerpt int      `json:"excerpt"`           // present only as a marked excerpt
+	Missing []string `json:"missing,omitempty"` // absent entirely
+	Recall  float64  `json:"recall"`            // Present / Total (full text)
 }
 
 // LLMProbeItem is one optional model-scored question.
@@ -72,6 +79,10 @@ type ProbeReport struct {
 	ReceivedAddressed ProbeBreakdown `json:"received_addressed"`
 	LLM               []LLMProbeItem `json:"llm,omitempty"`
 	GeneratedAt       time.Time      `json:"generated_at"`
+	// Budget is the effective prompt budget the probe measured under
+	// (session config, optionally with the observer's total override —
+	// issue #2): the shares and weights are the session's own.
+	Budget types.PromptBudgetConfig `json:"budget"`
 }
 
 // RunProbe runs the recall probe against an existing session and writes
@@ -152,7 +163,15 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 		}
 	}
 
-	// Build the prompt under measurement.
+	// Build the prompt under measurement. The effective budget: the
+	// session's own config (or the documented defaults), with the
+	// observer's total override patching ONLY the total (issue #2).
+	effBudget := a.promptBudget(nil)
+	if opts.BudgetOverride != nil && opts.BudgetOverride.TotalTokens > 0 {
+		effBudget = *opts.BudgetOverride
+	} else if opts.TotalTokensOverride > 0 {
+		effBudget.TotalTokens = opts.TotalTokensOverride
+	}
 	var prompt string
 	mode := "current"
 	if opts.Legacy {
@@ -171,7 +190,7 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 		prompt = a.assembleUserPrompt(ctx, promptSections{
 			Digest: digest, Recv: recv, Sent: sent,
 			NoEvents:  "(none — probe snapshot: cursors at the end of the stream)",
-			Budget:    opts.BudgetOverride,
+			Budget:    &effBudget,
 			Triggers:  triggers,
 			SysTokens: sysTokens,
 		})
@@ -186,6 +205,7 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 		Received:     scorePrivatePresence(prompt, recv),
 		Sent:         scorePrivatePresence(prompt, sent),
 		GeneratedAt:  time.Now().UTC(),
+		Budget:       effBudget,
 	}
 	// Public messages addressed to the agent by name.
 	var addressed []types.Event
@@ -235,40 +255,41 @@ func sanitizePathComponent(s string) string {
 // name matching (namesAgent / wordContains) lives in names.go and is
 // shared with retrieval salience (issue #7).
 
-// scorePrivatePresence checks, for each event, whether its text is
-// present verbatim in the prompt. recall = present / total.
+// scorePrivatePresence classifies each event: full text present (recall
+// numerator), present only as a marked excerpt (issue #2), or missing.
+// Recall keeps its meaning: full text only.
 func scorePrivatePresence(prompt string, evs []types.Event) ProbeBreakdown {
 	out := ProbeBreakdown{Total: len(evs)}
 	if out.Total == 0 {
 		return out
 	}
 	for _, ev := range evs {
-		text := ""
-		switch {
-		case ev.EventType == types.EventPrivateNote, ev.EventType == types.EventPrivateWhisper:
-			pl, err := types.DecodePrivateNote(ev.Payload)
-			if err == nil {
-				text = pl.Text
-			}
-		case ev.EventType == types.EventPrivateNoteSent, ev.EventType == types.EventPrivateWhisperSent:
-			pl, err := types.DecodePrivateSent(ev.Payload)
-			if err == nil {
-				text = pl.Text
-			}
-		case ev.EventType == types.EventMessage:
-			pl, err := types.DecodeMessage(ev.Payload)
-			if err == nil {
-				text = pl.Text
-			}
-		}
-		if text != "" && strings.Contains(prompt, text) {
+		text, ok := eventPayloadText(ev)
+		if ok && text != "" && strings.Contains(prompt, text) {
 			out.Present++
-		} else {
-			out.Missing = append(out.Missing, ev.EventID)
+			continue
 		}
+		if hasExcerptLine(prompt, ev) {
+			out.Excerpt++
+			continue
+		}
+		out.Missing = append(out.Missing, ev.EventID)
 	}
 	out.Recall = float64(out.Present) / float64(out.Total)
 	return out
+}
+
+// hasExcerptLine reports whether the prompt carries the marked excerpt
+// line for this event: a line with the excerpt marker that also names the
+// event's stream, sequence and actor.
+func hasExcerptLine(prompt string, ev types.Event) bool {
+	key := fmt.Sprintf("[%s#%d] %s", ev.StreamID, ev.StreamSeq, ev.Actor)
+	for _, line := range strings.Split(prompt, "\n") {
+		if strings.Contains(line, excerptMarker) && strings.Contains(line, key) {
+			return true
+		}
+	}
+	return false
 }
 
 // llmProbe asks the model questions whose answers are single source
