@@ -24,7 +24,7 @@ func whisperAction(to, text string) string {
 // carries the stub line only; the text appears ONLY under
 // events/private/<recipient>/; and no other agent's prompt ever contains
 // the private text.
-func TestT8WhisperActionPrivacy(t *testing.T) {
+func TestWhisperActionPrivacy(t *testing.T) {
 	dir := t.TempDir()
 	secret := "corridor-secret-99"
 	ada := llm.NewScripted(llm.Config{},
