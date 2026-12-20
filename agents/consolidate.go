@@ -42,6 +42,39 @@ const ConsolidationPromptVersion = "corridor-consolidation-v2"
 // repair loop to fix an over-long answer.
 const MaxNoteSummaryChars = 600
 
+// ConsolidationOutcome distinguishes the results of one consolidation
+// pass so no outcome is silent (issue #3): the caller — the session-end
+// pass especially — can tell "nothing to consolidate" from "the budget
+// refused" from a real failure.
+type ConsolidationOutcome int
+
+const (
+	// ConsolidationDone: the window was consolidated or a stored entry
+	// was reused for it.
+	ConsolidationDone ConsolidationOutcome = iota
+	// ConsolidationNothing: no unconsolidated events (nothing to do).
+	ConsolidationNothing
+	// ConsolidationBudgetBlocked: BeginLLMCall refused (R5.6 hard caps).
+	ConsolidationBudgetBlocked
+	// ConsolidationFailed: backend error or bounded repair exhausted;
+	// an error record was written durably.
+	ConsolidationFailed
+)
+
+// String names the outcome for logs and metrics.
+func (o ConsolidationOutcome) String() string {
+	switch o {
+	case ConsolidationDone:
+		return "ran"
+	case ConsolidationNothing:
+		return "nothing_to_do"
+	case ConsolidationBudgetBlocked:
+		return "skipped_budget"
+	default:
+		return "failed"
+	}
+}
+
 // ConsolidationMarker appears in every consolidation request; scripted
 // backends and tests use it to recognise the call. It never appears in a
 // decision prompt.
@@ -65,16 +98,17 @@ func consolidationStreams(agentID string) []types.StreamID {
 	}
 }
 
-// consolidateOverflow runs one bounded consolidation pass. It returns
-// true when the window was consolidated or reused. Errors are only
-// infrastructure errors; a failed/invalid LLM response is bounded here
-// and never fails the cycle.
-func (a *Agent) consolidateOverflow(ctx context.Context) (bool, error) {
+// consolidateOverflow runs one bounded consolidation pass. The outcome
+// distinguishes consolidated/reused, nothing-to-do, budget-refused and
+// failed; errors are only infrastructure errors. endPass selects the
+// session-end gate: the call may use the end-pass reserve and never
+// exceeds the full cap (issue #3).
+func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (ConsolidationOutcome, error) {
 	h := a.hub
 	pb := a.promptBudget(nil)
 	cp, err := h.LoadCheckpoint(ctx, a.id)
 	if err != nil {
-		return false, err
+		return ConsolidationNothing, err
 	}
 
 	// --- window: unconsolidated RAW events after the memory cursors,
@@ -93,12 +127,15 @@ func (a *Agent) consolidateOverflow(ctx context.Context) (bool, error) {
 		}
 		events, err := h.ListEventsAfter(ctx, a.id, stream, cursor, 0)
 		if err != nil {
-			return false, err
+			return ConsolidationNothing, err
 		}
 		var w streamWindow
 		w.stream = stream // was never assigned: cursors collapsed under ""
 		w.maxSeq = cursor
 		for _, ev := range events {
+			if ev.EventType == types.EventLifecycle {
+				continue // control plane, not conversation: never consolidated, never cited
+			}
 			line := formatEventLine(ev)
 			toks := EstimateTokens(line) + 8 // event-ID framing overhead
 			if inputTokens+toks > pb.ConsolidateMaxInput && pb.ConsolidateMaxInput > 0 {
@@ -115,7 +152,7 @@ func (a *Agent) consolidateOverflow(ctx context.Context) (bool, error) {
 		}
 	}
 	if len(windows) == 0 {
-		return false, nil
+		return ConsolidationNothing, nil
 	}
 
 	// --- resume: if a stored entry already proves this window was
@@ -129,7 +166,7 @@ func (a *Agent) consolidateOverflow(ctx context.Context) (bool, error) {
 	}
 	entries, err := h.ListMemories(ctx, a.id)
 	if err != nil {
-		return false, err
+		return ConsolidationNothing, err
 	}
 	for _, e := range entries {
 		for _, id := range e.Provenance {
@@ -139,9 +176,9 @@ func (a *Agent) consolidateOverflow(ctx context.Context) (bool, error) {
 					cursors[string(w.stream)] = w.maxSeq
 				}
 				if err := h.AdvanceMemoryCursors(ctx, a.id, cursors); err != nil {
-					return false, err
+					return ConsolidationNothing, err
 				}
-				return true, nil
+				return ConsolidationDone, nil
 			}
 		}
 	}
@@ -213,12 +250,18 @@ func (a *Agent) consolidateOverflow(ctx context.Context) (bool, error) {
 	var lastErrs []string
 	maxAttempts := a.cfg.MaxRepairAttempts + 1
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if err := h.BeginLLMCall(); err != nil {
+		var berr error
+		if endPass {
+			berr = h.BeginEndPassCall()
+		} else {
+			berr = h.BeginLLMCall()
+		}
+		if berr != nil {
 			var be *world.ErrBudgetExceeded
-			if errors.As(err, &be) {
-				return false, nil // the decision call's gate handles termination
+			if errors.As(berr, &be) {
+				return ConsolidationBudgetBlocked, nil // visible, never silent (issue #3)
 			}
-			return false, err
+			return ConsolidationFailed, berr
 		}
 		msg := user
 		if attempt > 1 {
@@ -230,7 +273,7 @@ func (a *Agent) consolidateOverflow(ctx context.Context) (bool, error) {
 		latency := time.Since(start)
 		if cerr != nil {
 			a.consolidationErrorRecord(ctx, "backend error: "+cerr.Error())
-			return false, nil
+			return ConsolidationFailed, nil
 		}
 		entry, verr := parseConsolidation(res.Content, windowIDs, currentNotes, MaxNoteSummaryChars)
 		if verr != nil {
@@ -245,26 +288,26 @@ func (a *Agent) consolidateOverflow(ctx context.Context) (bool, error) {
 			Model: model, Temperature: temperature, PromptVersion: ConsolidationPromptVersion,
 		}
 		if err := h.AppendMemoryEntry(ctx, a.id, entry); err != nil {
-			return false, err
+			return ConsolidationFailed, err
 		}
 		h.RecordConsolidationUsage(res.Usage.InputTokens, res.Usage.OutputTokens,
 			a.backend.Config().EstimatedCost(res.Usage), latency)
 		if err := a.runner.fault("after_consolidation_entry"); err != nil {
-			return true, err
+			return ConsolidationDone, err
 		}
 		cursors := map[string]int64{}
 		for _, w := range windows {
 			cursors[string(w.stream)] = w.maxSeq
 		}
 		if err := h.AdvanceMemoryCursors(ctx, a.id, cursors); err != nil {
-			return false, err
+			return ConsolidationFailed, err
 		}
-		return true, nil
+		return ConsolidationDone, nil
 	}
 	// Bounded repair exhausted: skip with an error record; the decision
 	// call still proceeds (R4.4 safe path for consolidation).
 	a.consolidationErrorRecord(ctx, "invalid consolidation response: "+strings.Join(lastErrs, "; "))
-	return false, nil
+	return ConsolidationFailed, nil
 }
 
 // parseConsolidation validates the model's answer deterministically:

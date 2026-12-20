@@ -128,9 +128,9 @@ func (a *Agent) cycle(ctx context.Context) error {
 		h.RecordRetrieval(stats.RetrievalCandidates, stats.RetrievalSelected)
 	}
 	if stats.OverflowTokens > a.promptBudget(nil).ConsolidateAbove {
-		if consolidated, cerr := a.consolidateOverflow(ctx); cerr != nil {
+		if outcome, cerr := a.consolidateOverflow(ctx, false); cerr != nil {
 			return a.handleCycleError(ctx, cerr)
-		} else if consolidated {
+		} else if outcome == ConsolidationDone {
 			// Rebuild the prompt so the decision sees the fresh note.
 			stats = &PromptStats{}
 			sysBase, user = a.buildPrompt(ctx, res, stats)

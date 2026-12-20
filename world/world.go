@@ -198,22 +198,23 @@ type Hub struct {
 	q       queue.Queue
 	dataDir string
 
-	mu            sync.Mutex // single serialized writer/mutator (R3.4, R3.11)
-	streamSeq     map[types.StreamID]int64
-	eventSeq      map[string]int64 // event_id -> seq (R3.10 identity dedup, conflict base)
-	eventCommit   map[string]int64 // event_id -> global commit order (cross-stream total order)
-	commitCounter int64
-	state         map[string]stateEntry
-	applied       map[string]struct{} // action_id -> applied (R3.6 idempotency)
-	agentState    map[string]types.AgentState
-	privateMsgs   []PrivateIndexEntry
-	wakeAt        map[string]time.Time
-	metrics       Metrics
-	budgetCalls   int
-	budgetTokens  int
-	budgetCost    float64
-	sessionDone   bool
-	endReason     string
+	mu             sync.Mutex // single serialized writer/mutator (R3.4, R3.11)
+	streamSeq      map[types.StreamID]int64
+	eventSeq       map[string]int64 // event_id -> seq (R3.10 identity dedup, conflict base)
+	eventCommit    map[string]int64 // event_id -> global commit order (cross-stream total order)
+	commitCounter  int64
+	state          map[string]stateEntry
+	applied        map[string]struct{} // action_id -> applied (R3.6 idempotency)
+	agentState     map[string]types.AgentState
+	privateMsgs    []PrivateIndexEntry
+	wakeAt         map[string]time.Time
+	metrics        Metrics
+	budgetCalls    int
+	budgetTokens   int
+	budgetCost     float64
+	endPassReserve int // LLM calls reserved for the session-end pass (issue #3)
+	sessionDone    bool
+	endReason      string
 }
 
 func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storage.Store, records storage.Records, q queue.Queue) (*Hub, error) {

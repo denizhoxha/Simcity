@@ -28,9 +28,29 @@ type BudgetStatus struct {
 }
 
 func (h *Hub) budgetExceededLocked() (string, bool) {
+	return h.budgetReasonLocked(false)
+}
+
+// budgetReasonLocked checks the session budgets. allowReserve is set by
+// the session-end consolidation pass: the LLM-call cap then applies at
+// its FULL value (the reserve is the pass's), while token, cost and
+// wall-clock caps are hard for everyone (issue #3, R5.6 extension).
+func (h *Hub) budgetReasonLocked(allowReserve bool) (string, bool) {
 	b := h.cfg.Budgets
-	if b.MaxLLMCalls > 0 && h.budgetCalls >= b.MaxLLMCalls {
-		return fmt.Sprintf("max LLM calls (%d) reached", b.MaxLLMCalls), true
+	if b.MaxLLMCalls > 0 {
+		limit := b.MaxLLMCalls
+		if h.endPassReserve > 0 && !allowReserve {
+			limit -= h.endPassReserve
+			if limit < 0 {
+				limit = 0
+			}
+		}
+		if h.budgetCalls >= limit {
+			if limit < b.MaxLLMCalls {
+				return fmt.Sprintf("max LLM calls (%d) reached, %d reserved for the session-end pass", b.MaxLLMCalls, b.MaxLLMCalls-limit), true
+			}
+			return fmt.Sprintf("max LLM calls (%d) reached", b.MaxLLMCalls), true
+		}
 	}
 	if b.MaxTokens > 0 && h.budgetTokens >= b.MaxTokens {
 		return fmt.Sprintf("max tokens (%d) reached", b.MaxTokens), true
@@ -45,6 +65,21 @@ func (h *Hub) budgetExceededLocked() (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// SetEndPassReserve reserves part of the session LLM-call cap for the
+// session-end consolidation pass (issue #3, extension of R5.6): decision
+// and in-cycle consolidation calls stop one call per reserved slot
+// early, and only the end pass (BeginEndPassCall) may use the reserve.
+// n <= 0 turns the reserve off. The total call count never exceeds
+// MaxLLMCalls. Token, cost and wall-clock caps get no reserve.
+func (h *Hub) SetEndPassReserve(n int) {
+	h.mu.Lock()
+	if n < 0 {
+		n = 0
+	}
+	h.endPassReserve = n
+	h.mu.Unlock()
 }
 
 // BudgetStatus returns the current budget position.
@@ -65,10 +100,22 @@ func (h *Hub) BudgetStatus() BudgetStatus {
 
 // BeginLLMCall atomically accounts for one upcoming LLM call and refuses
 // it when a budget is already exhausted (R5.6 enforced, R6.2 safety cap).
+// It respects the session-end pass reserve (SetEndPassReserve): decision
+// and in-cycle consolidation calls stop early when a reserve is set.
 func (h *Hub) BeginLLMCall() error {
+	return h.beginLLMCall(false)
+}
+
+// BeginEndPassCall is BeginLLMCall for the session-end consolidation
+// pass: it may use the reserve, and it never exceeds the full cap.
+func (h *Hub) BeginEndPassCall() error {
+	return h.beginLLMCall(true)
+}
+
+func (h *Hub) beginLLMCall(allowReserve bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if reason, exceeded := h.budgetExceededLocked(); exceeded {
+	if reason, exceeded := h.budgetReasonLocked(allowReserve); exceeded {
 		return &ErrBudgetExceeded{Reason: reason}
 	}
 	h.budgetCalls++
@@ -118,3 +165,7 @@ func (h *Hub) RecordPrivateTextLeak() { h.metrics.recordPrivateTextLeak() }
 // RecordCarryoverAppended counts carryover entries appended at session
 // end (design v2 M4).
 func (h *Hub) RecordCarryoverAppended(n int) { h.metrics.recordCarryoverAppended(n) }
+
+// RecordEndPassOutcome counts one session-end-pass outcome per agent
+// (issue #3): every outcome is visible in the metrics.
+func (h *Hub) RecordEndPassOutcome(outcome string) { h.metrics.recordEndPass(outcome) }

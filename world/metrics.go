@@ -44,6 +44,14 @@ type Metrics struct {
 	retrievalSelected        int
 	privateTextLeaks         int
 	carryoverEntriesAppended int
+
+	// Session-end pass outcomes per agent (issue #3): every outcome is
+	// visible, never silent.
+	endPassRan           int
+	endPassNothingToDo   int
+	endPassSkippedBudget int
+	endPassFailed        int
+	endPassTimeout       int
 }
 
 // MetricsSnapshot is a point-in-time metrics report (R5.6).
@@ -85,6 +93,12 @@ type MetricsSnapshot struct {
 	RetrievalCandidates      int     `json:"retrieval_candidates"`
 	RetrievalSelected        int     `json:"retrieval_selected"`
 	PrivateTextLeaks         int     `json:"private_text_leaks"`
+	// End-pass outcomes (issue #3): additive to the R5.6 schema.
+	EndPassRan           int `json:"end_pass_ran"`
+	EndPassNothingToDo   int `json:"end_pass_nothing_to_do"`
+	EndPassSkippedBudget int `json:"end_pass_skipped_budget"`
+	EndPassFailed        int `json:"end_pass_failed"`
+	EndPassTimeout       int `json:"end_pass_timeout"`
 }
 
 func (m *Metrics) recordCommit() {
@@ -189,6 +203,24 @@ func (m *Metrics) recordCarryoverAppended(n int) {
 	m.mu.Unlock()
 }
 
+// recordEndPass counts one session-end-pass outcome (issue #3).
+func (m *Metrics) recordEndPass(outcome string) {
+	m.mu.Lock()
+	switch outcome {
+	case "ran":
+		m.endPassRan++
+	case "nothing_to_do":
+		m.endPassNothingToDo++
+	case "skipped_budget":
+		m.endPassSkippedBudget++
+	case "failed":
+		m.endPassFailed++
+	case "timeout":
+		m.endPassTimeout++
+	}
+	m.mu.Unlock()
+}
+
 // recordAction counts one successfully applied action (M5: private-channel
 // visibility in metrics without manual decision counting). recipient is
 // only set for the private actions (note/whisper); it is empty otherwise.
@@ -289,5 +321,10 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		RetrievalCandidates:      m.retrievalCandidates,
 		RetrievalSelected:        m.retrievalSelected,
 		PrivateTextLeaks:         m.privateTextLeaks,
+		EndPassRan:               m.endPassRan,
+		EndPassNothingToDo:       m.endPassNothingToDo,
+		EndPassSkippedBudget:     m.endPassSkippedBudget,
+		EndPassFailed:            m.endPassFailed,
+		EndPassTimeout:           m.endPassTimeout,
 	}
 }

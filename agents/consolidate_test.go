@@ -46,6 +46,9 @@ type consolFake struct {
 	// firstLongSummary answers the first consolidation with an over-long
 	// summary (repair loop), later ones with the normal summary.
 	firstLongSummary bool
+	// junkAfterN, once set, turns every consolidation call after the
+	// N-th into garbage: a valid first pass followed by failing ones.
+	junkAfterN int
 
 	curEventIDs  []string // event IDs of the current pass's request
 	curNoteIDs   []string // note IDs of the current pass's request
@@ -97,12 +100,14 @@ func (f *consolFake) Complete(ctx context.Context, system, user string) (*llm.Re
 		}
 		f.dbg = append(f.dbg, fmt.Sprintf("call#%d win=%v notes=%v prevNotes=%v", f.consCalls, ids, noteIDs, prevNotes))
 		content := ""
-		switch f.provMode {
-		case provFakeID:
+		switch {
+		case f.junkAfterN > 0 && f.consCalls > f.junkAfterN:
+			content = "definitely not json"
+		case f.provMode == provFakeID:
 			content = `{"summary":"x","provenance":["evt_does_not_exist_123"]}`
-		case provMemID:
+		case f.provMode == provMemID:
 			content = `{"summary":"x","provenance":["mem_some_other_note"]}`
-		case provJunk:
+		case f.provMode == provJunk:
 			content = "definitely not json"
 		default:
 			prov := ids
@@ -314,11 +319,13 @@ func TestConsolidatedNotesRenderInPrompt(t *testing.T) {
 	}
 }
 
-// Below the threshold, consolidation never fires.
+// Below the threshold, IN-CYCLE consolidation never fires. The
+// session-end pass is not threshold-gated (issue #3): it runs once per
+// non-FAILED agent and produces exactly one consolidation call each.
 func TestConsolidationBelowThresholdSilent(t *testing.T) {
 	dir := t.TempDir()
-	ada := &consolFake{decisions: []string{sayAction("hello"), stopAction()}}
-	bo := &consolFake{decisions: []string{stopAction()}}
+	ada := &consolFake{decisions: []string{sayAction("hello"), stopAction()}, summary: "s"}
+	bo := &consolFake{decisions: []string{stopAction()}, summary: "s"}
 	pb := agents.DefaultPromptBudget() // full budget: no overflow
 	pb.ConsolidateAbove = 1_000_000
 	r := newConsolRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, pb, nil)
@@ -326,11 +333,15 @@ func TestConsolidationBelowThresholdSilent(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	cons, _ := ada.counts()
-	if cons != 0 {
-		t.Fatalf("consolidation fired %d times below the threshold", cons)
+	if cons != 1 {
+		t.Fatalf("consolidation fired %d times below the threshold; want exactly the one end-pass call", cons)
 	}
-	if entries := memoryEntries(t, r, "Ada"); len(entries) != 0 {
-		t.Fatalf("entries stored without a trigger: %+v", entries)
+	if entries := memoryEntries(t, r, "Ada"); len(entries) != 1 {
+		t.Fatalf("end pass stored %d entries, want 1: %+v", len(entries), entries)
+	}
+	snap := r.MetricsSnapshot()
+	if snap.EndPassRan != 2 {
+		t.Fatalf("end_pass_ran = %d, want 2 (every non-FAILED agent gets the pass)", snap.EndPassRan)
 	}
 }
 
@@ -426,18 +437,18 @@ func TestConsolidationCrashResumeReusesEntry(t *testing.T) {
 	}
 }
 
-// The session-end pass appends one entry per non-terminal agent even
-// when no in-cycle trigger fired, and the session is marked terminal
-// only after it (metrics.json and the memory entry both exist with the
-// COMPLETED session). Bo stops (terminal) so the session can end while
-// Ada is WAITING.
+// The session-end pass appends one entry per non-FAILED agent even when
+// no in-cycle trigger fired (issue #3: STOPPED agents get the pass too),
+// and the session is marked terminal only after it (metrics.json and the
+// memory entry both exist with the COMPLETED session). Bo stops (terminal)
+// so the session can end while Ada is WAITING.
 func TestSessionEndConsolidationPass(t *testing.T) {
 	dir := t.TempDir()
 	const summary = "Session-end note: the phase is decided."
 	pb := agents.DefaultPromptBudget()
 	pb.ConsolidateAbove = 1_000_000 // no in-cycle trigger possible
 	ada := &consolFake{decisions: []string{sayAction("wrap up"), waitAction(60000)}, summary: summary}
-	bo := &consolFake{decisions: []string{stopAction()}}
+	bo := &consolFake{decisions: []string{stopAction()}, summary: summary + " (bo)"}
 	r := newConsolRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, pb, nil)
 	if err := runWithTimeout(t, r, 30*time.Second); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -457,9 +468,10 @@ func TestSessionEndConsolidationPass(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, r.SessionID(), "artifacts", "metrics.json")); err != nil {
 		t.Fatalf("metrics artifact missing: %v", err)
 	}
-	// Bo (terminal) got no pass and never saw the note.
-	if entries := memoryEntries(t, r, "Bo"); len(entries) != 0 {
-		t.Fatalf("terminal agent got a consolidation pass: %+v", entries)
+	// Bo is STOPPED: it still gets the end pass (issue #3), and the
+	// counters show both agents ran.
+	if snap := r.MetricsSnapshot(); snap.EndPassRan != 2 {
+		t.Fatalf("end_pass_ran = %d, want 2 (STOPPED agents get the pass)", snap.EndPassRan)
 	}
 	for _, p := range bo.decisionPrompts() {
 		if strings.Contains(p, summary) {
