@@ -15,8 +15,8 @@ import (
 	"time"
 )
 
-// OpenAIBackend talks to any OpenAI-compatible /chat/completions endpoint
-// (R4.6): Splash/Qwen4 local, Ollama, OpenAI, Azure. One implementation
+// OpenAIBackend talks to any OpenAI-compatible /chat/completions endpoint:
+// Splash/Qwen4 local, Ollama, OpenAI, Azure. One implementation
 // for all cognition uses; no per-provider cognition forks.
 type OpenAIBackend struct {
 	cfg    Config
@@ -24,7 +24,7 @@ type OpenAIBackend struct {
 }
 
 // NewOpenAI returns a backend for cfg. The API key (if APIKeyEnv is set)
-// is read from the environment at request time and never logged (R6.5).
+// is read from the environment at request time and never logged.
 func NewOpenAI(cfg Config) *OpenAIBackend {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -63,7 +63,7 @@ type chatResponse struct {
 }
 
 // Complete performs one chat completion with bounded retries and explicit
-// error classification (R4.6).
+// error classification.
 func (o *OpenAIBackend) Complete(ctx context.Context, system, user string) (*Result, error) {
 	body, err := json.Marshal(chatRequest{
 		Model:       o.cfg.Model,
@@ -123,7 +123,7 @@ func (o *OpenAIBackend) doAttempt(ctx context.Context, body []byte) (*Result, er
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if o.cfg.APIKeyEnv != "" {
-		key := os.Getenv(o.cfg.APIKeyEnv) // value never logged (R6.5)
+		key := os.Getenv(o.cfg.APIKeyEnv) // value never logged
 		if key == "" {
 			return nil, wrapFatal(fmt.Errorf("llm: environment variable %s is not set", o.cfg.APIKeyEnv))
 		}
@@ -186,7 +186,7 @@ func truncate(s string, n int) string {
 }
 
 // Reachable reports whether the backend's endpoint accepts TCP connections.
-// It is a startup diagnostic (R6.4): the runner fails fast with a clear
+// It is a startup diagnostic: the runner fails fast with a clear
 // error if the endpoint is unavailable. It consumes no inference capacity.
 func Reachable(cfg Config, timeout time.Duration) error {
 	if err := validateURL(cfg.BaseURL); err != nil {

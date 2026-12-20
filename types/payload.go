@@ -3,9 +3,9 @@ package types
 import "encoding/json"
 
 // Causation links a derived event to its sources. It is the primary
-// deduplication metadata for echo separation (R3.10): event IDs and action
+// deduplication metadata for echo separation: event IDs and action
 // IDs, not content hashes. It travels inside payloads (SQ-01), keeping the
-// R3.4 envelope field set exact.
+// envelope field set exact.
 type Causation struct {
 	CausedBy []string `json:"caused_by,omitempty"` // source event IDs
 	ActionID string   `json:"action_id,omitempty"` // action that produced this event
@@ -19,14 +19,14 @@ type MessagePayload struct {
 
 // PrivateNotePayload is the payload of a "private_note" event (and, with
 // the same shape, "private_whisper"). Private message text lives ONLY here
-// and in the observer-only private index (R3.8, R5.2).
+// and in the observer-only private index.
 type PrivateNotePayload struct {
 	Text      string    `json:"text"`
 	Causation Causation `json:"causation,omitempty"`
 }
 
 // NoteStubPayload is the payload of the public-stream stub for a private
-// note or whisper (R5.2): stub text only, never private message content.
+// note or whisper: stub text only, never private message content.
 type NoteStubPayload struct {
 	To          string `json:"to"`
 	NoteEventID string `json:"note_event_id"`
@@ -39,7 +39,7 @@ type NoteStubPayload struct {
 // own copy of a private message, carrying the recipient, the text,
 // causation, and the original private event's ID. It lives only under
 // events/private-sent/<sender>/ and is read only by the sender and the
-// observer (R2.7).
+// observer.
 type PrivateSentPayload struct {
 	To            string    `json:"to"`
 	Text          string    `json:"text"`
@@ -48,9 +48,8 @@ type PrivateSentPayload struct {
 	Causation     Causation `json:"causation,omitempty"`
 }
 
-// StateChangePayload is the payload of a "state_change" event (R3.9,
-// R3.11). Conflict records the per-key conflict outcome when the
-// last-writer-wins policy applies (R3.11: conflict recorded as an event).
+// StateChangePayload is the payload of a "state_change" event. Conflict records the per-key conflict outcome when the
+// last-writer-wins policy applies (conflict recorded as an event).
 type StateChangePayload struct {
 	Key           string          `json:"key"`
 	Value         json.RawMessage `json:"value"`
@@ -59,7 +58,7 @@ type StateChangePayload struct {
 	Causation     Causation       `json:"causation,omitempty"`
 }
 
-// InterventionPayload is the payload of an "intervention" event (R4.5).
+// InterventionPayload is the payload of an "intervention" event.
 // Unique ID, source identity, timestamp and schema_version are carried by
 // the event envelope plus the Source field here.
 type InterventionPayload struct {
@@ -68,7 +67,7 @@ type InterventionPayload struct {
 	Data   json.RawMessage `json:"data,omitempty"`
 }
 
-// LifecyclePayload is the payload of a "lifecycle" event (R2.8, R2.9).
+// LifecyclePayload is the payload of a "lifecycle" event.
 type LifecyclePayload struct {
 	Scope  string `json:"scope"` // "session" | "agent"
 	ID     string `json:"id"`    // session ID or agent name
@@ -91,7 +90,7 @@ type GoalEventPayload struct {
 	Causation  Causation       `json:"causation,omitempty"`
 }
 
-// Decode helpers. They enforce the versioned-schema rule (R6.6): an
+// Decode helpers. They enforce the versioned-schema rule: an
 // unknown schema version is an explicit error, never a silent reinterpret.
 
 func DecodeMessage(p json.RawMessage) (MessagePayload, error) {

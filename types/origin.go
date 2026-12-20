@@ -5,7 +5,7 @@ package types
 //
 //	witnessed — a raw event the agent was authorized to see. It records
 //	            that something was said, not that it is true.
-//	ratified  — the current value in the state stream (R3.11); only
+//	ratified  — the current value in the state stream; only
 //	            change_state alters shared state.
 //	inferred  — model-produced (consolidation summaries, carryover
 //	            lessons). "Your own notes (may be wrong)".

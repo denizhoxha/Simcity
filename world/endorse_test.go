@@ -150,7 +150,7 @@ func TestInterventionCanSetGoalButNotEndorse(t *testing.T) {
 }
 
 // Goal keys and endorsement keys wake EVERY agent regardless of state
-// subscriptions (R3.9 extension).
+// subscriptions.
 func TestGoalKeysWakeAllAgents(t *testing.T) {
 	ctx := context.Background()
 	zero := 0

@@ -27,7 +27,7 @@ func KnownCarryoverKind(k CarryoverKind) bool {
 // names the session the entry was distilled from; Provenance lists the
 // raw event IDs (of that session) it was distilled from — never another
 // memory. Origin is always "inferred": carryover is model-generated
-// memory, quoted at most by its owning agent (R2.7).
+// memory, quoted at most by its owning agent.
 type CarryoverEntry struct {
 	MemoryID   string        `json:"memory_id"`
 	SessionID  string        `json:"session_id"`

@@ -11,6 +11,7 @@ README or other docs, commit messages or pull request text:
 - design document names or versions ("design v2", "draft", "section 5")
 - milestone or step labels ("M0", "M2", "STEP 3", "phase 1")
 - issue, gap or finding numbers ("issue #3", "gap 4")
+- requirement or test-plan identifiers ("R2.7", "T8", "C-23")
 - decision or amendment identifiers ("owner decision 3", "A-09", "D-22")
 - who asked for something or when ("by owner decision", dates of decisions)
 - paths to local, unpublished notes (`local-docs/...`)
@@ -23,8 +24,8 @@ Commit messages say what changed and why. They may reference a GitHub issue
 or pull request with `Refs #N` on its own line at the end; nothing else from
 the list above.
 
-The README describes current behaviour only: no history, no requirement
-identifiers, no internal labels.
+The README describes current behaviour only: no history and no internal
+labels.
 
 ## Checks before committing
 

@@ -19,7 +19,7 @@ func whisperAction(to, text string) string {
 	return string(b)
 }
 
-// T8 regression for the whisper action (W-05/W-03): a whisper decision
+// Privacy regression for the whisper action: a whisper decision
 // commits a private_whisper event + public stub; the public transcript
 // carries the stub line only; the text appears ONLY under
 // events/private/<recipient>/; and no other agent's prompt ever contains
@@ -79,27 +79,27 @@ func TestT8WhisperActionPrivacy(t *testing.T) {
 		if ev.EventType == types.EventPrivateWhisperStub {
 			stubs++
 			if strings.Contains(string(ev.Payload), secret) {
-				t.Fatal("whisper text leaked into a public stub (T8 violation)")
+				t.Fatal("whisper text leaked into a public stub (privacy violation)")
 			}
 			if !strings.Contains(string(ev.Payload), "passes a private whisper to Bo") {
 				t.Fatalf("stub wording wrong: %s", ev.Payload)
 			}
 		}
 		if strings.Contains(string(ev.Payload), secret) {
-			t.Fatal("whisper text leaked into the public stream (T8 violation)")
+			t.Fatal("whisper text leaked into the public stream (privacy violation)")
 		}
 	}
 	if stubs != 1 {
 		t.Fatalf("public whisper stubs = %d, want 1", stubs)
 	}
 
-	// Prompt-context privacy (T8): the private
+	// Prompt-context privacy: the private
 	// text appears only in the SENDER's prompt (its own sent copy under
 	// "You whispered to ...") and the RECIPIENT's prompt. A third agent
 	// never sees it.
 	for _, call := range cy.Calls() {
 		if strings.Contains(call.System+call.User, secret) {
-			t.Fatal("private content leaked into Cy's prompt (T8 violation)")
+			t.Fatal("private content leaked into Cy's prompt (privacy violation)")
 		}
 	}
 	boSaw := false
@@ -140,7 +140,7 @@ func TestT8WhisperActionPrivacy(t *testing.T) {
 	}
 }
 
-// W-05(d): the decision prompt offers BOTH private actions with their
+// The decision prompt offers BOTH private actions with their
 // distinct registers, and neither appears when the private channel is off.
 func TestPromptOffersNoteAndWhisperRegisters(t *testing.T) {
 	run := func(t *testing.T, private bool) string {
@@ -186,7 +186,7 @@ func TestPromptOffersNoteAndWhisperRegisters(t *testing.T) {
 	})
 }
 
-// W-01: a persona with a decision-guidance override keeps its dossier AND
+// A persona with a decision-guidance override keeps its dossier AND
 // receives the guidance in the same prompt.
 func TestPromptIncludesDossierAndGuidance(t *testing.T) {
 	dir := t.TempDir()

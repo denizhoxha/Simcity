@@ -19,7 +19,7 @@ import (
 // the private messages the agent received AND sent, in sequence order.
 // The sender sees its own sent text on a later cycle; the recipient still
 // sees a received whisper two or more cycles later; a third agent's
-// prompt contains neither (T8 extended to the sender-copy stream and the
+// prompt contains neither (extended to the sender-copy stream and the
 // new section).
 func TestPrivateExchangesPromptSection(t *testing.T) {
 	dir := t.TempDir()
@@ -110,11 +110,11 @@ func TestPrivateExchangesPromptSection(t *testing.T) {
 		t.Fatalf("Bo saw the received whisper in %d prompts, want >= 2 (first + later cycles); calls=%d", boSightings, len(bo.Calls()))
 	}
 
-	// T8 extended: Cy's prompts contain neither secret — neither what Bo
+	// Privacy: Cy's prompts contain neither secret — neither what Bo
 	// received nor anything addressed to Bo.
 	for _, call := range cy.Calls() {
 		if strings.Contains(call.System+call.User, secret) {
-			t.Fatal("private text leaked into Cy's prompt (T8 violation)")
+			t.Fatal("private text leaked into Cy's prompt (privacy violation)")
 		}
 		if strings.Contains(call.User, "## Your private exchanges\nYou ") {
 			t.Fatal("Cy's prompt claims private exchanges it never had")

@@ -60,16 +60,16 @@ func TestPrivateSentStreamCommit(t *testing.T) {
 		t.Fatalf("sender copy causation = %+v", pl.Causation)
 	}
 
-	// Access control (R2.7/T8 extended): only the sender may read its own
+	// Access control: only the sender may read its own
 	// private-sent stream; other agents and the recipients cannot.
 	if _, err := hub.ListEventsAfter(ctx, "Ada", types.PrivateSentStream("Ada"), 0, 0); err != nil {
 		t.Fatalf("sender cannot read own private-sent stream: %v", err)
 	}
 	if _, err := hub.ListEventsAfter(ctx, "Bo", types.PrivateSentStream("Ada"), 0, 0); err == nil {
-		t.Fatal("recipient Bo authorized to read Ada's private-sent stream (T8 violation)")
+		t.Fatal("recipient Bo authorized to read Ada's private-sent stream (privacy violation)")
 	}
 	if _, err := hub.ListEventsAfter(ctx, "Cy", types.PrivateSentStream("Ada"), 0, 0); err == nil {
-		t.Fatal("Cy authorized to read Ada's private-sent stream (T8 violation)")
+		t.Fatal("Cy authorized to read Ada's private-sent stream (privacy violation)")
 	}
 	// The sender copy is not in any agent's ReadUnread batches and not in
 	// the observer-only private index.
@@ -120,7 +120,7 @@ func TestPrivateSentCommitWakesNobody(t *testing.T) {
 	}
 }
 
-// R3.6/R3.12: a crash between the three commits of a private action is
+// A crash between the three commits of a private action is
 // repaired idempotently on restart, exactly like the historical
 // private-event + stub pair.
 func TestPrivateSentCrashRecoveryThreeWayCommit(t *testing.T) {

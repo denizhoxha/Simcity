@@ -85,7 +85,7 @@ func readPublic(t *testing.T, hub *world.Hub) []types.Event {
 	return evs
 }
 
-// T1: basic event delivery — a relevant agent wakes after an event.
+// Basic event delivery — a relevant agent wakes after an event.
 func TestT1BasicEventDelivery(t *testing.T) {
 	ctx := context.Background()
 	hub, _ := bootstrap(t, "Ada", "Bo", "Cy")
@@ -95,7 +95,7 @@ func TestT1BasicEventDelivery(t *testing.T) {
 		t.Fatalf("seq = %d, want 1", ev.StreamSeq)
 	}
 
-	// Public events wake every agent (in-process push at commit, R3.5/D1).
+	// Public events wake every agent (in-process push at commit).
 	for _, a := range []string{"Ada", "Bo", "Cy"} {
 		if hub.Queue().Depth(a) != 1 {
 			t.Fatalf("agent %s: wake depth = %d, want 1", a, hub.Queue().Depth(a))
@@ -116,7 +116,7 @@ func TestT1BasicEventDelivery(t *testing.T) {
 	}
 }
 
-// T2: duplicate wake-up signals — no duplicate action application.
+// Duplicate wake-up signals — no duplicate action application.
 func TestT2DuplicateWakeIdempotency(t *testing.T) {
 	ctx := context.Background()
 	hub, _ := bootstrap(t, "Ada", "Bo")
@@ -128,7 +128,7 @@ func TestT2DuplicateWakeIdempotency(t *testing.T) {
 		t.Fatalf("duplicate wakes did not coalesce: depth = %d", hub.Queue().Depth("Bo"))
 	}
 
-	// Applying the same decision twice is a no-op the second time (R3.6).
+	// Applying the same decision twice is a no-op the second time.
 	d := types.Decision{
 		DecisionID: types.NewDecisionID(),
 		ActionID:   types.NewActionID(),
@@ -161,8 +161,8 @@ func TestT2DuplicateWakeIdempotency(t *testing.T) {
 	}
 }
 
-// T3: out-of-order wake-up signals — correct logical processing order.
-// Logical order comes from stream_seq, never from wake/listing order (R3.7).
+// Out-of-order wake-up signals — correct logical processing order.
+// Logical order comes from stream_seq, never from wake/listing order.
 func TestT3OutOfOrderWakeSignals(t *testing.T) {
 	ctx := context.Background()
 	hub, _ := bootstrap(t, "Ada", "Bo")
@@ -194,7 +194,7 @@ func TestT3OutOfOrderWakeSignals(t *testing.T) {
 	}
 }
 
-// T4: message burst/coalescing — no actual message/event content lost.
+// Message burst/coalescing — no actual message/event content lost.
 func TestT4BurstCoalescingNoContentLoss(t *testing.T) {
 	ctx := context.Background()
 	hub, _ := bootstrap(t, "Ada", "Bo", "Cy")
@@ -206,7 +206,7 @@ func TestT4BurstCoalescingNoContentLoss(t *testing.T) {
 		want = append(want, text)
 		appendMessage(t, hub, "Ada", text)
 	}
-	// The wake queue coalesces (R3.5/D5) ...
+	// The wake queue coalesces ...
 	if d := hub.Queue().Depth("Bo"); d > 1 {
 		t.Fatalf("queue depth = %d, want at most 1 (coalesced)", d)
 	}
@@ -230,7 +230,7 @@ func TestT4BurstCoalescingNoContentLoss(t *testing.T) {
 	}
 }
 
-// T5: runner crash — agent resumes from durable progress.
+// Runner crash — agent resumes from durable progress.
 func TestT5CrashRecoveryFromPersistedLifecycle(t *testing.T) {
 	ctx := context.Background()
 	dir := ""
@@ -239,7 +239,7 @@ func TestT5CrashRecoveryFromPersistedLifecycle(t *testing.T) {
 		dir = d
 
 		// Ada reads events and persists the decision, but crashes before
-		// applying it (T5: crash after DECISION_PERSISTED).
+		// applying it (crash after DECISION_PERSISTED).
 		appendMessage(t, hub, "Bo", "pre-crash context")
 		res, err := hub.ReadUnread(ctx, "Ada")
 		if err != nil {
@@ -301,7 +301,7 @@ func TestT5CrashRecoveryFromPersistedLifecycle(t *testing.T) {
 	if n := len(readPublic(t, hub2)); n != 2 {
 		t.Fatalf("public events after recovery = %d, want exactly 2", n)
 	}
-	// Reconciliation re-enqueues wakes for anything unread (R3.12).
+	// Reconciliation re-enqueues wakes for anything unread.
 	if err := hub2.Reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestT5CrashRecoveryFromPersistedLifecycle(t *testing.T) {
 }
 
 // T5b: crash before a decision existed — EVENTS_READ pending is recovered
-// by re-reading (the interrupted LLM request may be repeated, R4.3).
+// by re-reading (the interrupted LLM request may be repeated).
 func TestT5bCrashBeforeDecision(t *testing.T) {
 	ctx := context.Background()
 	hub, dir := bootstrap(t, "Ada", "Bo")
@@ -341,7 +341,7 @@ func TestT5bCrashBeforeDecision(t *testing.T) {
 	}
 }
 
-// T6: crash after action application — the action is not applied twice.
+// Crash after action application — the action is not applied twice.
 func TestT6CrashAfterApplyNoDoubleApplication(t *testing.T) {
 	ctx := context.Background()
 	hub, dir := bootstrap(t, "Ada", "Bo")
@@ -360,7 +360,7 @@ func TestT6CrashAfterApplyNoDoubleApplication(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The real cycle persists the pending decision in the checkpoint before
-	// applying (R3.6); simulate the same durable sequence.
+	// applying; simulate the same durable sequence.
 	if err := hub.SavePendingRead(ctx, "Ada", d.CursorRanges); err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +391,7 @@ func TestT6CrashAfterApplyNoDoubleApplication(t *testing.T) {
 		t.Fatalf("resume apply: %v", err)
 	}
 	if !out.Duplicate {
-		t.Fatal("recovery re-applied an already-applied action (T6 violation)")
+		t.Fatal("recovery re-applied an already-applied action (idempotency violation)")
 	}
 	if err := hub2.AdvanceCursor(ctx, "Ada", works[0].Decision.CursorRanges); err != nil {
 		t.Fatal(err)
@@ -401,7 +401,7 @@ func TestT6CrashAfterApplyNoDoubleApplication(t *testing.T) {
 	}
 }
 
-// T7: concurrent state changes — no silent lost updates (R3.11).
+// Concurrent state changes — no silent lost updates.
 func TestT7ConcurrentStateChanges(t *testing.T) {
 	ctx := context.Background()
 	hub, _ := bootstrap(t, "A1", "A2", "A3", "A4", "A5", "A6")
@@ -499,7 +499,7 @@ func TestT7bRejectPolicy(t *testing.T) {
 	}
 }
 
-// State subscriptions (R3.9): only interested agents are woken.
+// State subscriptions: only interested agents are woken.
 func TestStateSubscriptions(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -525,8 +525,8 @@ func TestStateSubscriptions(t *testing.T) {
 	}
 }
 
-// T15: export reconstruction — the human-readable transcript matches the
-// stored events (R3.2, R3.7, R5.1).
+// Export reconstruction — the human-readable transcript matches the
+// stored events.
 func TestT15TranscriptReconstruction(t *testing.T) {
 	ctx := context.Background()
 	hub, dir := bootstrap(t, "Ada", "Bo")
@@ -584,7 +584,7 @@ func TestT15TranscriptReconstruction(t *testing.T) {
 	}
 }
 
-// Intervention idempotency and audit (R4.5).
+// Intervention idempotency and audit.
 func TestInterventionIdempotent(t *testing.T) {
 	ctx := context.Background()
 	hub, _ := bootstrap(t, "Ada", "Bo")
@@ -617,7 +617,7 @@ func TestInterventionIdempotent(t *testing.T) {
 	}
 }
 
-// Session and agent lifecycle transitions are durable events (R2.8, R2.9).
+// Session and agent lifecycle transitions are durable events.
 func TestLifecycleTransitions(t *testing.T) {
 	ctx := context.Background()
 	hub, _ := bootstrap(t, "Ada", "Bo")
@@ -634,11 +634,11 @@ func TestLifecycleTransitions(t *testing.T) {
 	if err := hub.TransitionAgent(ctx, "Ada", types.AgentStopped, "done"); err != nil {
 		t.Fatalf("ada stopped: %v", err)
 	}
-	// Terminal states reject further transitions (R2.9).
+	// Terminal states reject further transitions.
 	if err := hub.TransitionAgent(ctx, "Ada", types.AgentActive, "x"); err == nil {
 		t.Fatal("terminal agent transitioned")
 	}
-	// Invalid session transition rejected (R2.8: COMPLETED is terminal).
+	// Invalid session transition rejected (COMPLETED is terminal).
 	if err := hub.TransitionSession(ctx, types.SessionCompleted, "end"); err != nil {
 		t.Fatal(err)
 	}
@@ -667,7 +667,7 @@ func TestLifecycleTransitions(t *testing.T) {
 	}
 }
 
-// Wake-up latency is measured separately from LLM latency (R5.6) and the
+// Wake-up latency is measured separately from LLM latency and the
 // P95 target (< 2s) is trivially met in-process — but still measured.
 func TestWakeLatencyMeasured(t *testing.T) {
 	hub, _ := bootstrap(t, "Ada", "Bo")
@@ -680,7 +680,7 @@ func TestWakeLatencyMeasured(t *testing.T) {
 		t.Fatal("wake latency not measured")
 	}
 	if snap.WakeLatencyP95Ms >= 2000 {
-		t.Fatalf("wake latency P95 = %fms, target < 2000ms (R3.5)", snap.WakeLatencyP95Ms)
+		t.Fatalf("wake latency P95 = %fms, target < 2000ms", snap.WakeLatencyP95Ms)
 	}
 	t.Logf("event-to-wake latency: P50=%.3fms P95=%.3fms (target < 2000ms)",
 		snap.WakeLatencyP50Ms, snap.WakeLatencyP95Ms)
@@ -743,7 +743,7 @@ func TestPrivateIsolationAtHub(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(cyRes.Batches[privStream]) != 0 {
-		t.Fatal("Cy received another agent's private event (T8 violation)")
+		t.Fatal("Cy received another agent's private event (privacy violation)")
 	}
 	if _, err := hub.ReadUnread(ctx, "Ada"); err != nil {
 		t.Fatal(err)
@@ -756,7 +756,7 @@ func TestPrivateIsolationAtHub(t *testing.T) {
 		t.Fatal("Cy authorized to list Bo's private stream")
 	}
 
-	// Public log carries the stub only (R5.2).
+	// Public log carries the stub only.
 	public := readPublic(t, hub)
 	if len(public) != 1 || public[0].EventType != types.EventPrivateNoteStub {
 		t.Fatalf("public stream = %+v, want only the stub", public)
@@ -769,7 +769,7 @@ func TestPrivateIsolationAtHub(t *testing.T) {
 		t.Fatal("whisper text leaked into the public stub")
 	}
 
-	// Observer-only private index (R3.8).
+	// Observer-only private index.
 	index := hub.Observer().PrivateIndex()
 	if len(index) != 1 || index[0].Text != "whisper-text-742" || index[0].From != "Ada" || index[0].To != "Bo" {
 		t.Fatalf("private index = %+v", index)
@@ -788,7 +788,7 @@ func TestPrivateIsolationAtHub(t *testing.T) {
 	}
 }
 
-// Whisper network graph export (R5.4).
+// Whisper network graph export.
 func TestWhisperGraphExport(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

@@ -2,7 +2,7 @@ package types
 
 // Goal-based session ending: an optional session goal — a condition on
 // world state — is the third ending condition next to "all agents stopped"
-// and a budget cap (R6.2 extension).
+// and a budget cap.
 
 import (
 	"bytes"
@@ -13,8 +13,8 @@ import (
 
 // EndorseSeparator is the reserved endorsement namespace separator: an
 // endorsement key is "<goal key>/endorse/<agent name>". The change_state
-// key charset was extended with "/" for exactly this namespace (R2.3
-// extension); goal keys themselves may not contain "/".
+// key charset was extended with "/" for exactly this namespace;
+// goal keys themselves may not contain "/".
 const EndorseSeparator = "/endorse/"
 
 // EndorseAll and EndorseMajority are the named endorsement resolutions.

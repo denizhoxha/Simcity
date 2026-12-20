@@ -1,9 +1,9 @@
-// Package llm provides the LLM backend interface (R4.6): any
+// Package llm provides the LLM backend interface: any
 // OpenAI-compatible endpoint (Splash/Qwen4 local, Ollama, OpenAI, Azure)
 // behind ONE small interface with capability detection. Cognition
 // implementations are per-provider, never per-use-case. Secrets come from
 // environment variables named in config — never embedded in objects, logs
-// or exports (R6.5).
+// or exports.
 package llm
 
 import (
@@ -15,7 +15,7 @@ import (
 )
 
 // Config configures one LLM backend. APIKeyEnv names the environment
-// variable holding the key (R6.5: the value never appears in config
+// variable holding the key (the value never appears in config
 // objects, logs or exports).
 type Config struct {
 	BaseURL         string // full OpenAI-compatible chat completions URL
@@ -25,11 +25,11 @@ type Config struct {
 	Timeout         time.Duration // per-attempt request timeout
 	MaxRetries      int           // bounded retries on retryable errors
 	MaxTokens       int           // 0 = unset
-	CostPer1KInput  float64       // estimated cost (R5.6); 0 = unknown
+	CostPer1KInput  float64       // estimated cost; 0 = unknown
 	CostPer1KOutput float64
 }
 
-// Usage reports token counts for cost/latency tracking (R5.6).
+// Usage reports token counts for cost/latency tracking.
 type Usage struct {
 	InputTokens  int
 	OutputTokens int
@@ -43,13 +43,13 @@ type Result struct {
 	Model   string
 }
 
-// EstimatedCost computes estimated USD cost from usage (R5.6).
+// EstimatedCost computes estimated USD cost from usage.
 func (c Config) EstimatedCost(u Usage) float64 {
 	return float64(u.InputTokens)/1000.0*c.CostPer1KInput +
 		float64(u.OutputTokens)/1000.0*c.CostPer1KOutput
 }
 
-// Capabilities describes optional backend features (R4.6 capability
+// Capabilities describes optional backend features (capability
 // detection).
 type Capabilities struct {
 	StructuredOutput bool // native JSON-schema enforcement (unused in v1)
@@ -57,11 +57,11 @@ type Capabilities struct {
 	UsageReporting   bool
 }
 
-// Backend is the one small LLM interface (R4.6).
+// Backend is the one small LLM interface.
 type Backend interface {
 	// Complete sends one chat-completion request. Errors are classified:
 	// wrap llm.ErrRetryable for transient failures, llm.ErrFatal for
-	// permanent ones (R4.6).
+	// permanent ones.
 	Complete(ctx context.Context, system, user string) (*Result, error)
 
 	// Capabilities reports backend feature detection.
@@ -71,7 +71,7 @@ type Backend interface {
 	Config() Config
 }
 
-// Error classification (R4.6: retryable vs fatal).
+// Error classification (retryable vs fatal).
 var (
 	ErrRetryable = errors.New("llm: retryable error")
 	ErrFatal     = errors.New("llm: fatal error")

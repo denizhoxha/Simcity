@@ -1,11 +1,11 @@
 package world
 
 // Goal-based session ending (optional): the world evaluates the session goal after each
-// committed state-relevant event, INSIDE the serialized mutation path
-// (R3.11), so evaluation depends only on committed state events and a
+// committed state-relevant event, INSIDE the serialized mutation path,
+// so evaluation depends only on committed state events and a
 // replay reaches the goal at the same sequence. The durable goal events
 // (goal_reached / goal_holding / goal_lost) carry deterministic event
-// IDs (R3.6), so a repeated evaluation after a crash is idempotent.
+// IDs, so a repeated evaluation after a crash is idempotent.
 
 import (
 	"context"
@@ -43,7 +43,7 @@ type GoalProgress struct {
 // GoalProgress). The channel is never closed while the hub lives.
 func (h *Hub) GoalReachedChan() <-chan GoalProgress { return h.goalReachedCh }
 
-// GoalProgress returns the current goal position (R2.6 observable world).
+// GoalProgress returns the current goal position (observable world).
 func (h *Hub) GoalProgress() GoalProgress {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -110,7 +110,7 @@ func (h *Hub) goalAssessLocked() (bool, json.RawMessage, []string) {
 // current hold: the highest state seq among the goal key and the
 // endorsing writes. It makes the goal event IDs deterministic — the same
 // durable events always produce the same anchor, so a repeated
-// evaluation after a crash reuses the same event identity (R3.6).
+// evaluation after a crash reuses the same event identity.
 func (h *Hub) goalAnchorLocked(endorsers []string) int64 {
 	anchor := int64(0)
 	if e, ok := h.state[h.cfg.Goal.Key]; ok && e.Seq > anchor {
@@ -125,7 +125,7 @@ func (h *Hub) goalAnchorLocked(endorsers []string) int64 {
 }
 
 // evaluateGoalLocked runs after each committed public or state event,
-// inside the serialized path (R3.11). ev is nil for the resume
+// inside the serialized path. ev is nil for the resume
 // evaluation, which treats a pending hold as passed. Caller must hold
 // h.mu.
 func (h *Hub) evaluateGoalLocked(ctx context.Context, ev *types.Event) {
@@ -176,7 +176,7 @@ func (h *Hub) evaluateGoalLocked(ctx context.Context, ev *types.Event) {
 
 // commitGoalReachedLocked records the durable goal_reached event and
 // flips the in-memory ending state. A repeated call is idempotent through
-// the deterministic event ID (R3.6/R3.10).
+// the deterministic event ID.
 func (h *Hub) commitGoalReachedLocked(ctx context.Context, anchor int64, value json.RawMessage, endorsers []string) {
 	g := h.cfg.Goal
 	_, existing, err := h.commitGoalEventLocked(ctx, types.EventGoalReached, anchor, types.GoalEventPayload{
@@ -185,7 +185,7 @@ func (h *Hub) commitGoalReachedLocked(ctx context.Context, anchor int64, value j
 	})
 	if err != nil {
 		// The commit that triggered this already succeeded; the next
-		// commit or the restart re-evaluates and repairs (R3.6).
+		// commit or the restart re-evaluates and repairs.
 		log.Printf("corridor: goal_reached commit failed: %v", err)
 		return
 	}

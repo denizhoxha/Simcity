@@ -139,7 +139,7 @@ func TestCarryoverOptInAcrossSessions(t *testing.T) {
 	}
 	for _, p := range bo2.decisionPrompts() {
 		if strings.Contains(p, summary) {
-			t.Fatal("Bo's prompt contains Ada's carryover (R2.7 violation)")
+			t.Fatal("Bo's prompt contains Ada's carryover (access violation)")
 		}
 	}
 

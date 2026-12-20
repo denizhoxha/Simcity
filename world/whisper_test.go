@@ -37,7 +37,7 @@ func privateDecision(hub *world.Hub, agent string, action types.ActionType, to, 
 	}
 }
 
-// W-05: whisper is a first-class private action alongside note. It
+// Whisper is a first-class private action alongside note. It
 // validates, commits a private_whisper event + private_whisper_stub, and
 // wakes exactly the recipient.
 func TestWhisperActionCommitsAndWakesRecipient(t *testing.T) {
@@ -68,7 +68,7 @@ func TestWhisperActionCommitsAndWakesRecipient(t *testing.T) {
 		t.Fatalf("stub event = %q, want private_whisper_stub", out.Events[1].EventType)
 	}
 
-	// The stub carries the whisper wording, never the text (R5.2).
+	// The stub carries the whisper wording, never the text.
 	stubPL, err := types.DecodeNoteStub(out.Events[1].Payload)
 	if err != nil {
 		t.Fatal(err)
@@ -87,10 +87,10 @@ func TestWhisperActionCommitsAndWakesRecipient(t *testing.T) {
 	}
 	cyRes, _ := hub.ReadUnread(ctx, "Cy")
 	if len(cyRes.Batches[types.PrivateStream("Bo")]) != 0 {
-		t.Fatal("Cy received another agent's whisper (T8 violation)")
+		t.Fatal("Cy received another agent's whisper (privacy violation)")
 	}
 	// Wake: the private event wakes the recipient; the public stub wakes
-	// everyone (whisper EXISTENCE is public, R5.2) — coalesced to one
+	// everyone (whisper EXISTENCE is public) — coalesced to one
 	// signal per agent.
 	if hub.Queue().Depth("Bo") != 1 {
 		t.Fatalf("Bo wake depth = %d, want 1", hub.Queue().Depth("Bo"))
@@ -112,9 +112,9 @@ func TestWhisperActionCommitsAndWakesRecipient(t *testing.T) {
 	}
 }
 
-// W-05 regression: the note action still commits with its historical event
+// Regression: the note action still commits with its historical event
 // types, stub wording and deterministic event IDs, so old sessions resume
-// unchanged (R3.12).
+// unchanged.
 func TestNoteActionUnchangedRegression(t *testing.T) {
 	hub, ctx := bootstrapPrivate(t)
 	out, err := hub.ApplyDecision(ctx, privateDecision(hub, "Ada", types.ActionNote, "Bo", "memo-text-1"))
@@ -135,7 +135,7 @@ func TestNoteActionUnchangedRegression(t *testing.T) {
 	}
 }
 
-// W-02: the metrics snapshot carries additive per-action counters and a
+// The metrics snapshot carries additive per-action counters and a
 // per-recipient private-message map, without manual decision counting.
 func TestMetricsActionCounters(t *testing.T) {
 	hub, ctx := bootstrapPrivate(t)

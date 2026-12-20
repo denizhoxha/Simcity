@@ -1,12 +1,12 @@
 // Package agents hosts the runner goroutines: wake -> read -> decide ->
-// act (R2.2). Agents depend on world, llm, queue and types; they NEVER
-// touch storage directly (R2.7) — all durable reads/writes go through the
+// act. Agents depend on world, llm, queue and types; they NEVER
+// touch storage directly — all durable reads/writes go through the
 // world module's explicit interfaces.
 //
-// There is no world tick and no central scheduler (R1.1): agents run
+// There is no world tick and no central scheduler: agents run
 // autonomous loops driven by in-process wake-up signals, durable-event
 // reads after persisted cursors, agent-controlled sleeps and startup
-// reconciliation (R2.4, R3.12).
+// reconciliation.
 package agents
 
 import (
@@ -29,7 +29,7 @@ import (
 )
 
 // PromptVersion and ConfigVersion identify the prompt/config generation
-// for decision records and recovery (R4.3, R5.3).
+// for decision records and recovery.
 const (
 	PromptVersion = "corridor-prompt-v1"
 	ConfigVersion = "corridor-config-v1"
@@ -95,31 +95,31 @@ type RunnerConfig struct {
 	DataDir        string
 	SessionID      string // empty -> create a new session
 	Topic          string
-	Personas       map[string]*types.Persona // loaded by the composition root (R2.2)
+	Personas       map[string]*types.Persona // loaded by the composition root
 	Backends       map[string]llm.Backend    // injected backends (tests/dry runs); nil -> OpenAI-compatible
 	LLM            llm.Config
-	ConflictPolicy string // "lww" (default) | "reject" (R3.11)
+	ConflictPolicy string // "lww" (default) | "reject"
 	PrivateChannel bool   // enable the note action (private channel)
 	// Carryover opts the session into cross-session agent memory
 	// (off by default); recorded in session.json for a NEW
 	// session together with the starting file version per agent.
 	Carryover     bool
-	Budgets       types.Budgets // session execution budgets (R5.6, enforced)
+	Budgets       types.Budgets // session execution budgets
 	Subscriptions map[string][]string
 	ModelSettings map[string]types.ModelSettings
 
-	MaxRepairAttempts      int // bounded repair on invalid output (R4.4); default 3
-	MaxConsecutiveFailures int // -> agent FAILED (R2.9); default 3
+	MaxRepairAttempts      int // bounded repair on invalid output; default 3
+	MaxConsecutiveFailures int // -> agent FAILED; default 3
 	ContextWindow          int // legacy public transcript digest size; still accepted for old configs, the public section is budget-driven now
 	RetryBackoff           time.Duration
-	SkipLLMCheck           bool // skip the R6.4 endpoint reachability diagnostic
+	SkipLLMCheck           bool // skip the endpoint reachability diagnostic
 	// PromptBudget is the prompt budget / retrieval scoring config for a
 	// NEW session (recorded in session.json); zero -> DefaultPromptBudget.
 	// On resume the durable session config is authoritative.
 	PromptBudget types.PromptBudgetConfig
 
-	// EndPassReserve sizes the session-end consolidation reserve
-	// (extension of R5.6): nil = automatic (EndPassReserve: one call
+	// EndPassReserve sizes the session-end consolidation reserve:
+	// nil = automatic (EndPassReserve: one call
 	// per agent, two with carryover on, but never more than
 	// a quarter of MaxLLMCalls), 0 = off, N = reserve N calls.
 	// Only the end pass may use the reserve; the total never exceeds
@@ -136,7 +136,7 @@ type RunnerConfig struct {
 	// the durable session config is authoritative and this is ignored.
 	Goal *types.GoalInput
 
-	// FaultHook is a test seam for crash-recovery tests (R3.6, T5/T6):
+	// FaultHook is a test seam for crash-recovery tests:
 	// it is invoked at lifecycle points; returning an error simulates a
 	// crash at that point. Production code never sets it.
 	FaultHook func(point string) error
@@ -167,7 +167,7 @@ func (c *RunnerConfig) withDefaults() {
 }
 
 // Runner hosts one session: the hub, the wake-up queues and all agent
-// goroutines (R2.1: one binary, one process).
+// goroutines (one binary, one process).
 type Runner struct {
 	cfg     RunnerConfig
 	hub     *world.Hub
@@ -197,7 +197,7 @@ type Runner struct {
 }
 
 // NewRunner loads personas, bootstraps (or resumes) the session, wires
-// modules and runs startup diagnostics (R6.4: fail fast with a clear error
+// modules and runs startup diagnostics (fail fast with a clear error
 // if the data directory or LLM endpoint is unavailable).
 func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 	cfg.withDefaults()
@@ -247,7 +247,7 @@ func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 		}
 	}
 
-	// Session-end pass reserve (extension of R5.6): decision
+	// Session-end pass reserve: decision
 	// calls stop early when a call budget is set, and only the end pass
 	// may use the reserve. Configurable; 0 turns it off. Run-level,
 	// never persisted in session.json.
@@ -265,7 +265,7 @@ func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 			hub.SessionID(), reserve, cfg.Budgets.MaxLLMCalls, cfg.Budgets.MaxLLMCalls-reserve)
 	}
 
-	// Startup diagnostics (R6.4).
+	// Startup diagnostics.
 	if cfg.Backends == nil && !cfg.SkipLLMCheck {
 		if err := llm.Reachable(cfg.LLM, 5*time.Second); err != nil {
 			return nil, fmt.Errorf("agents: startup diagnostic failed: %w", err)
@@ -337,12 +337,12 @@ func (r *Runner) SessionID() string { return r.hub.SessionID() }
 func (r *Runner) Created() bool { return r.created }
 
 // Run starts all agent goroutines and blocks until the session completes,
-// a crash is simulated, or ctx is cancelled (graceful shutdown, R6.1:
+// a crash is simulated, or ctx is cancelled (graceful shutdown:
 // in-flight cycles are persisted for recovery, never silently lost).
 func (r *Runner) Run(ctx context.Context) error {
 	// Kickoff: a new session wakes every agent once so they may initiate
-	// autonomously without any world tick (R2.4, T9). A resumed session
-	// relies on reconciliation (R3.12) and persisted lifecycle state.
+	// autonomously without any world tick. A resumed session
+	// relies on reconciliation and persisted lifecycle state.
 	if r.created {
 		for _, a := range r.agents {
 			r.q.Mark(queue.WakeSignal{AgentID: a.id, Reason: queue.ReasonSessionStart})
@@ -371,7 +371,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	// end — closing turns are never repeated across restarts.
 	go r.watchGoal()
 
-	// Monitor: session completion conditions (R6.2) and crash detection.
+	// Monitor: session completion conditions and crash detection.
 	monDone := make(chan struct{})
 	go func() {
 		defer close(monDone)
@@ -406,7 +406,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		case <-time.After(15 * time.Second):
 		}
 	case <-ctx.Done():
-		// Graceful shutdown (R6.1): stop scheduling new work; agents finish
+		// Graceful shutdown: stop scheduling new work; agents finish
 		// or persist their in-flight cycle for recovery. The session stays
 		// resumable from durable progress.
 		r.cancel()
@@ -458,7 +458,7 @@ func (r *Runner) runEndConsolidation(ctx context.Context) {
 	states := r.hub.AgentStates()
 	for _, a := range r.agents {
 		if st, ok := states[a.id]; ok && st == types.AgentFailed {
-			continue // FAILED never resumes consolidation (R2.9)
+			continue // FAILED never resumes consolidation
 		}
 		outcome := r.runAgentEndPass(ctx, a)
 		r.hub.RecordEndPassOutcome(outcome)
@@ -552,7 +552,7 @@ func lastSpaceIndex(r []rune) int {
 	return -1
 }
 
-// finalizeSession marks the session terminal (R2.8) — AFTER the metrics
+// finalizeSession marks the session terminal — AFTER the metrics
 // artifact and the end-of-session consolidation pass.
 func (r *Runner) finalizeSession(ctx context.Context) {
 	if st, _ := r.hub.SessionStatus(); st == types.SessionCompleted {
@@ -567,9 +567,9 @@ func (r *Runner) finalizeSession(ctx context.Context) {
 	_ = r.hub.TransitionSession(ctx, types.SessionCompleted, reason)
 }
 
-// allAgentsDone implements the R6.2/R2.9 completion rule: every agent is
+// allAgentsDone implements the completion rule: every agent is
 // STOPPED/FAILED, or terminal-or-WAITING with at least one terminal agent
-// (a WAITING agent does not prevent session completion, R2.9).
+// (a WAITING agent does not prevent session completion).
 func (r *Runner) allAgentsDone() bool {
 	states := r.hub.AgentStates()
 	if len(states) == 0 {
@@ -610,7 +610,7 @@ func (r *Runner) requestEnd(ctx context.Context, reason string) {
 	r.closeEndOnce()
 }
 
-// requestEndIfAllStopped checks the R6.2 completion condition after an
+// requestEndIfAllStopped checks the completion condition after an
 // agent termination and ends the session when every agent is done.
 func (r *Runner) requestEndIfAllStopped(ctx context.Context) {
 	if r.allAgentsDone() {
@@ -630,7 +630,7 @@ func (r *Runner) closeEndOnce() {
 func (r *Runner) agentLoop(ctx context.Context, a *Agent) {
 	defer r.wg.Done()
 
-	// Recovery (R3.6, R6.1): resume unfinished durable work first.
+	// Recovery: resume unfinished durable work first.
 	if err := a.resumePending(ctx); err != nil {
 		markFailedBestEffort(ctx, a, err)
 		return
@@ -649,7 +649,7 @@ func (r *Runner) agentLoop(ctx context.Context, a *Agent) {
 			return
 		}
 
-		// Timed sleep is agent-controlled and needs no world tick (R2.4);
+		// Timed sleep is agent-controlled and needs no world tick;
 		// relevant events wake suspended agents early.
 		var timerC <-chan time.Time
 		var timer *time.Timer
@@ -736,18 +736,18 @@ func (r *Runner) writeMetricsArtifact(ctx context.Context) {
 	_ = r.hub.WriteArtifact(ctx, "metrics.json", data)
 }
 
-// RequestShutdown triggers a graceful shutdown (R6.1): agents stop at stage
+// RequestShutdown triggers a graceful shutdown: agents stop at stage
 // boundaries, in-flight cycles stay persisted for recovery, and the session
 // remains resumable.
 func (r *Runner) RequestShutdown() { r.cancel() }
 
-// MetricsSnapshot returns the session metrics report (R5.6).
+// MetricsSnapshot returns the session metrics report.
 func (r *Runner) MetricsSnapshot() world.MetricsSnapshot {
 	return r.hub.Metrics().Snapshot()
 }
 
-// LoadPersonas reads every persona folder under dir (R2.5: folder name =
-// agent name). It is a composition-root helper (R2.2).
+// LoadPersonas reads every persona folder under dir (folder name =
+// agent name). It is a composition-root helper.
 func LoadPersonas(dir string) (map[string]*types.Persona, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {

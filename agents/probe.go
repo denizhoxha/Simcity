@@ -24,7 +24,7 @@ import (
 //
 // It lives in agents (not world) because prompt assembly is an agents
 // responsibility; it reaches durable state only through the world hub's
-// authorized interfaces (R2.7) and the privileged observer view.
+// authorized interfaces and the privileged observer view.
 
 // ProbeOptions selects what to probe.
 type ProbeOptions struct {
@@ -86,7 +86,7 @@ type LLMProbeCounts struct {
 	FullTextAgreement int `json:"fulltext_agreement"`
 }
 
-// ProbeReport is the probe artifact (R5.1 observer-controlled export).
+// ProbeReport is the probe artifact (observer-controlled export).
 type ProbeReport struct {
 	SessionID       string         `json:"session_id"`
 	AgentID         string         `json:"agent_id"`

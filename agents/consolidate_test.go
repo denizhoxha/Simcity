@@ -318,7 +318,7 @@ func bigNote() string {
 // The trigger fires only above the configured threshold, at most one
 // consolidation call per cycle, entries are appended with real provenance
 // readable by the owning agent, and consolidation is reported separately
-// from decision calls (R5.6).
+// from decision calls.
 func TestConsolidationTriggerAndAccounting(t *testing.T) {
 	dir := t.TempDir()
 	const summary = "The corridor decided the phase; the plan is recorded."
@@ -356,7 +356,7 @@ func TestConsolidationTriggerAndAccounting(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, r.SessionID(), "memory", "Ada", "index.jsonl")); err != nil {
 		t.Fatalf("memory index missing: %v", err)
 	}
-	// Resume cursors recorded in the checkpoint (R4.3).
+	// Resume cursors recorded in the checkpoint.
 	cp, err := r.Hub().LoadCheckpoint(ctx, "Ada")
 	if err != nil {
 		t.Fatal(err)
@@ -417,7 +417,7 @@ func TestConsolidatedNotesRenderInPrompt(t *testing.T) {
 	}
 	for _, p := range bo.decisionPrompts() {
 		if strings.Contains(p, summary) || strings.Contains(p, "[inferred]") {
-			t.Fatal("Bo's prompt contains Ada's consolidated note (R2.7 violation)")
+			t.Fatal("Bo's prompt contains Ada's consolidated note (access violation)")
 		}
 	}
 }

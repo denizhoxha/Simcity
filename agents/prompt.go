@@ -12,12 +12,12 @@ import (
 	"corridor/world"
 )
 
-// Prompt assembly (R2.7): only explicitly authorized context is selected
+// Prompt assembly: only explicitly authorized context is selected
 // here — the agent's own dossier, the observable world state, the public
 // transcript digest, and events from streams the agent is authorized to
 // read (public, state, interventions, and its OWN private and private-sent
 // streams). Other agents' private events and the observer-only private
-// index are never included (T8).
+// index are never included.
 //
 // Budget shares: persona, rules,
 // world state and "new events since your last cycle" are never truncated
@@ -42,7 +42,7 @@ func (a *Agent) systemPrompt() string {
 	b.WriteString(a.persona.PromptBlock() + "\n\n")
 	if guidance, ok := a.persona.DecisionGuidanceOverride(); ok {
 		// decision-guidance.md overrides the decision prompt per persona
-		// (R2.5). It is additive to the dossier: the persona keeps who it
+		// It is additive to the dossier: the persona keeps who it
 		// is (profile/interests/views) and gains how it plays the game.
 		b.WriteString("## Decision guidance\n")
 		b.WriteString(guidance + "\n\n")
@@ -345,7 +345,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 
 	// --- private exchange lines: the agent's OWN received
 	//     and sent private messages — ALL of them are must-cover:
-	//     none may silently vanish. Only this agent's streams are read (R2.7);
+	//     none may silently vanish. Only this agent's streams are read;
 	//     a session created before the sender-copy stream existed simply has
 	//     no sent entries — not an error. ------------------------------------
 	privateMustCover := func(types.Event) bool { return true }
@@ -362,7 +362,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 
 	// --- consolidated notes lines: the agent's OWN memory
 	//     index, rendered with the inferred label within its budget share.
-	//     Only the owning agent reads its index (R2.7). -----------------------
+	//     Only the owning agent reads its index. -----------------------
 	var notesLines strings.Builder
 	notesUsed, notesOmitted := renderNoteLines(&notesLines, noteEntries, notesBudget)
 
@@ -397,7 +397,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	//     cross-session entries, rendered with the inferred label within
 	//     its budget share AND the configured carryover_cap.
 	//     Rendered only when the session opted in and there is something
-	//     to carry; only the owning agent reads its file (R2.7, R5.1).
+	//     to carry; only the owning agent reads its file.
 	//     Not a tail-offer target: it keeps its share and cap.
 	var carrySec strings.Builder
 	carryUsed := 0
@@ -656,7 +656,7 @@ func cutSummaryToRunes(s string, n int) string {
 
 // currentNoteEntries returns the agent's non-superseded memory entries in
 // append order (the render order of the notes section). Only the owning
-// agent's index is read (R2.7).
+// agent's index is read.
 func (a *Agent) currentNoteEntries(ctx context.Context) []types.MemoryEntry {
 	entries, err := a.hub.ListMemories(ctx, a.id)
 	if err != nil {
@@ -840,7 +840,7 @@ type newEventEntry struct {
 }
 
 // newEventEntries renders the post-cursor events of this cycle, in
-// stream/seq order, skipping echoes of own writes (R3.10) and the control
+// stream/seq order, skipping echoes of own writes and the control
 // plane (lifecycle).
 func (a *Agent) newEventEntries(s promptSections) []newEventEntry {
 	if s.NoEvents != "" {
@@ -850,7 +850,7 @@ func (a *Agent) newEventEntries(s promptSections) []newEventEntry {
 	for _, stream := range []types.StreamID{types.StreamPublic, types.StreamState, types.StreamInterventions, types.PrivateStream(a.id)} {
 		for _, ev := range s.Res.Batches[stream] {
 			if isEcho(a.id, ev) {
-				continue // R3.10: echoes of own writes are distinguished by event identity
+				continue // Echoes of own writes are distinguished by event identity
 			}
 			if ev.EventType == types.EventLifecycle || types.IsGoalEventType(ev.EventType) {
 				continue // control plane, not conversation
@@ -906,8 +906,8 @@ func (a *Agent) legacyProbePrompt(digest []types.Event) string {
 	return b.String()
 }
 
-// isEcho reports whether an event is an echo of this agent's own write
-// (R3.10): deduplication uses event identity (actor + event ID), never a
+// isEcho reports whether an event is an echo of this agent's own write:
+// deduplication uses event identity (actor + event ID), never a
 // content hash.
 func isEcho(agentID string, ev types.Event) bool {
 	if ev.EventType == types.EventIntervention {

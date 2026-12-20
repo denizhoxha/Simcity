@@ -17,7 +17,7 @@ import (
 // Everything here is stdlib and in-process: no model
 // call, so the selection is identical for a given event log and testable
 // with fixed fixtures. Candidates are ALWAYS built from events the agent
-// is authorized to read (R2.7): the caller passes only its own streams.
+// is authorized to read: the caller passes only its own streams.
 
 // retrievalCandidate is one event plus its rendered prompt line; the
 // token estimate is taken from the line, because that is what enters the

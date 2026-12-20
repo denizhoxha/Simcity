@@ -15,7 +15,7 @@ import (
 // Cross-session carryover memory (opt): the per-agent
 // append-only file <data-dir>/memory/<agent>/carryover.jsonl lives OUTSIDE
 // any one session and is written by the session-end consolidation pass.
-// All access is centralized here (R2.7, R5.1): an agent's code path can
+// All access is centralized here: an agent's code path can
 // only reach its OWN carryover through these methods, and anything
 // exported and re-imported passes the same checks.
 
@@ -58,8 +58,8 @@ func lastCarryoverVersion(dr storage.DataRecords, agentID string) (string, error
 }
 
 // AppendCarryover appends one carryover entry to the agent's
-// cross-session file. The world module is the single serialized writer
-// (R3.4, R6.3); the entry must be a valid carryover record.
+// cross-session file. The world module is the single serialized writer;
+// the entry must be a valid carryover record.
 func (h *Hub) AppendCarryover(ctx context.Context, agentID string, entry types.CarryoverEntry) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -84,7 +84,7 @@ func (h *Hub) AppendCarryover(ctx context.Context, agentID string, entry types.C
 }
 
 // ListCarryover returns the agent's carryover entries in append order.
-// An agent may read only its OWN carryover (R2.7); there is deliberately
+// An agent may read only its OWN carryover; there is deliberately
 // no observer view — the next session cannot read the old session's
 // private streams, so a carryover reference without the owning agent is
 // useless.

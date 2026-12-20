@@ -14,10 +14,10 @@ import (
 	"strings"
 )
 
-// FSStore is the local filesystem Store implementation (R3.1, R3.2):
+// FSStore is the local filesystem Store implementation:
 // immutable, sequenced event objects under a data directory. Commits are
 // atomic via write-temp-then-rename. Consistency: the runner is the single
-// serialized writer per stream (R3.4, R6.3).
+// serialized writer per stream.
 type FSStore struct {
 	root string
 }
@@ -31,7 +31,7 @@ func NewFSStore(root string) (*FSStore, error) {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, fmt.Errorf("storage: create data dir: %w", err)
 	}
-	// Startup diagnostic (R6.4): data directory must be writable.
+	// Startup diagnostic: data directory must be writable.
 	probe := filepath.Join(root, ".corridor-write-probe")
 	if err := os.WriteFile(probe, []byte("ok"), 0o644); err != nil {
 		return nil, fmt.Errorf("storage: data dir %s not writable: %w", root, err)
@@ -85,7 +85,7 @@ func (s *FSStore) Put(ctx context.Context, key StreamKey, seq int64, obj any) er
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	// Atomic commit: write-temp-then-rename (R3.1).
+	// Atomic commit: write-temp-then-rename.
 	tmp := target + fmt.Sprintf(".tmp-%d-%s", os.Getpid(), randSuffix())
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
@@ -120,7 +120,7 @@ func (s *FSStore) Get(ctx context.Context, key StreamKey, seq int64) ([]byte, er
 }
 
 // ListAfter returns committed objects with Seq > afterSeq in ascending seq
-// order (R3.7: ordering comes from seq, never from directory listing).
+// order (ordering comes from seq, never from directory listing).
 func (s *FSStore) ListAfter(ctx context.Context, key StreamKey, afterSeq int64, limit int) ([]StoredObject, error) {
 	dir := s.eventDir(key)
 	entries, err := os.ReadDir(dir)
@@ -169,14 +169,14 @@ func randSuffix() string {
 
 // FSRecords is the filesystem Records implementation: durable lifecycle
 // records (decisions, checkpoints, artifacts) and the session config, all
-// scoped to one session under <root>/<session>/ (R3.2 layout).
+// scoped to one session under <root>/<session>/ (layout).
 type FSRecords struct {
 	root    string
 	session string
 }
 
 // NewFSRecords returns a session-scoped Records implementation rooted at
-// the same data directory as the event Store (R3.2 layout).
+// the same data directory as the event Store (layout).
 func NewFSRecords(root, session string) (*FSRecords, error) {
 	if _, err := NewFSStore(root); err != nil {
 		return nil, err
@@ -247,8 +247,8 @@ func (r *FSRecords) WriteRecord(ctx context.Context, category, scope, name strin
 
 // AppendRecord appends data atomically-enough for single-writer logs:
 // one O_APPEND write after MkdirAll (the world module is the single
-// serialized writer per stream, R3.4/R6.3). Existing bytes are never
-// rewritten: the memory index is append-only (R4.2).
+// serialized writer per stream). Existing bytes are never
+// rewritten: the memory index is append-only.
 func (r *FSRecords) AppendRecord(ctx context.Context, category, scope, name string, data []byte) error {
 	p, err := r.recordPath(category, scope, name)
 	if err != nil {
@@ -282,7 +282,7 @@ func (s *FSStore) dataPath(category, scope, name string) (string, error) {
 }
 
 // AppendDataRecord appends data to <root>/<category>/<scope>/<name>
-// (data-dir scope, cross-session agent memory, R5.1).
+// (data-dir scope, cross-session agent memory).
 func (s *FSStore) AppendDataRecord(category, scope, name string, data []byte) error {
 	p, err := s.dataPath(category, scope, name)
 	if err != nil {

@@ -10,10 +10,10 @@ import (
 	"corridor/types"
 )
 
-// Observer is the separate, privileged observer view (R2.7): full read
+// Observer is the separate, privileged observer view: full read
 // access over all streams including every recipient's private events, for
 // analysis and export. It is never handed to agent code; agents receive
-// only authorized data through the Hub's explicit interfaces (R2.7).
+// only authorized data through the Hub's explicit interfaces.
 type Observer struct {
 	h *Hub
 }
@@ -22,7 +22,7 @@ type Observer struct {
 func (h *Hub) Observer() *Observer { return &Observer{h: h} }
 
 // AllEvents returns events of any stream after a sequence number,
-// including all private streams (observer privilege, R2.7).
+// including all private streams (observer privilege).
 func (o *Observer) AllEvents(ctx context.Context, stream types.StreamID, afterSeq int64, limit int) ([]types.Event, error) {
 	if !types.KnownStream(stream) {
 		return nil, fmt.Errorf("world: unknown stream %q", stream)
@@ -45,16 +45,16 @@ func (o *Observer) AllInterventionEvents(ctx context.Context) ([]types.Event, er
 	return o.h.listStream(ctx, types.StreamInterventions, 0, 0)
 }
 
-// PrivateIndex returns the observer-only private index (R3.8): every
+// PrivateIndex returns the observer-only private index: every
 // private message with sender, recipient and text. It is NEVER included in
-// any agent's prompt (anti-leak rule, R3.8).
+// any agent's prompt (anti-leak rule).
 func (o *Observer) PrivateIndex() []PrivateIndexEntry {
 	o.h.mu.Lock()
 	defer o.h.mu.Unlock()
 	return append([]PrivateIndexEntry(nil), o.h.privateMsgs...)
 }
 
-// WhisperGraph is the whisper network graph export (R5.4):
+// WhisperGraph is the whisper network graph export:
 // sender->receiver counts and hub detection.
 type WhisperGraph struct {
 	Edges       map[string]int `json:"edges"` // "From->To" -> count
@@ -64,7 +64,7 @@ type WhisperGraph struct {
 }
 
 // ExportWhisperGraph builds the whisper network graph from durable private
-// events (R5.4), writes it to artifacts/whisper_graph.json and returns it.
+// events, writes it to artifacts/whisper_graph.json and returns it.
 func (o *Observer) ExportWhisperGraph(ctx context.Context) (*WhisperGraph, error) {
 	index := o.PrivateIndex()
 	g := &WhisperGraph{Edges: map[string]int{}, GeneratedAt: time.Now().UTC()}
@@ -106,7 +106,7 @@ func (o *Observer) ExportWhisperGraph(ctx context.Context) (*WhisperGraph, error
 }
 
 // RebuildProjections reconstructs transcript, state snapshot and private
-// index from durable events (R3.2, R5.1).
+// index from durable events.
 func (o *Observer) RebuildProjections(ctx context.Context) error {
 	return o.h.RebuildProjections(ctx)
 }

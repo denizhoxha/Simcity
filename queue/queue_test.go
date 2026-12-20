@@ -48,7 +48,7 @@ func TestCoalescingDoesNotBlock(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("Mark blocked — coalescing must never block (R3.5)")
+		t.Fatal("Mark blocked — coalescing must never block")
 	}
 	if q.Depth("Bo") > 1 {
 		t.Fatalf("Depth = %d, want at most 1", q.Depth("Bo"))

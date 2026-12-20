@@ -1,11 +1,11 @@
-// Package world is the authoritative hub (R2.2): event streams, routing,
+// Package world is the authoritative hub: event streams, routing,
 // wake-up dispatch, world-state writes and access control. It is passive
-// in deciding what agents should do (R1.1) but authoritative in enforcing
-// world rules (R2.7, R3.7). The world module is the single serialized
-// writer per stream (R3.4, R3.11); all commits and world-state mutations
+// in deciding what agents should do but authoritative in enforcing
+// world rules. The world module is the single serialized
+// writer per stream; all commits and world-state mutations
 // serialize on one mutex inside this module.
 //
-// Dependency rule (R2.2): world -> queue, storage, types. Nothing imports
+// Dependency rule: world -> queue, storage, types. Nothing imports
 // upward: world never imports agents.
 package world
 
@@ -25,7 +25,7 @@ import (
 	"corridor/types"
 )
 
-// Conflict policies for world-state writes (R3.11).
+// Conflict policies for world-state writes.
 const (
 	PolicyLWW    = "lww"    // last-writer-wins; conflict recorded as an event
 	PolicyReject = "reject" // conflicting write is rejected
@@ -36,7 +36,7 @@ const (
 var ErrStateConflict = errors.New("world: state conflict")
 
 // SessionConfig is the durable session configuration
-// (corridor-data/<session>/session.json). Subscriptions (R3.9) are
+// (corridor-data/<session>/session.json). Subscriptions are
 // reconstructed from it on restart.
 type SessionConfig struct {
 	SessionID      string                         `json:"session_id"`
@@ -58,12 +58,12 @@ type SessionConfig struct {
 	// (off by default). CarryoverVersions records, per
 	// agent, the version (last memory_id, "" when the file did not
 	// exist) of <data-dir>/memory/<agent>/carryover.jsonl at session
-	// start, so runs are independent and comparable (R5.1).
+	// start, so runs are independent and comparable.
 	Carryover         bool              `json:"carryover,omitempty"`
 	CarryoverVersions map[string]string `json:"carryover_versions,omitempty"`
 	// Goal is the optional goal-based ending condition:
 	// nil when no goal is configured — such a session behaves exactly as
-	// before (endless, or ended by the R5.6 caps). A session without a
+	// before (endless, or ended by the caps). A session without a
 	// goal writes no "goal" field.
 	Goal *types.GoalConfig `json:"goal,omitempty"`
 }
@@ -92,8 +92,8 @@ type BootstrapOptions struct {
 }
 
 // BootstrapSession creates or resumes a session: it opens the filesystem
-// store rooted at DataDir (R3.2), loads or writes session.json, rebuilds
-// stream counters and indexes from durable events (R3.12 startup
+// store rooted at DataDir, loads or writes session.json, rebuilds
+// stream counters and indexes from durable events (startup
 // reconciliation), and returns the hub. The bool reports whether a new
 // session was created (vs. resumed).
 func BootstrapSession(ctx context.Context, opts BootstrapOptions, q queue.Queue) (*Hub, bool, error) {
@@ -195,13 +195,13 @@ func BootstrapSession(ctx context.Context, opts BootstrapOptions, q queue.Queue)
 type stateEntry struct {
 	Value     json.RawMessage
 	Seq       int64
-	CommitSeq int64 // global commit order across streams (R3.11 conflict detection)
+	CommitSeq int64 // global commit order across streams (conflict detection)
 	Writer    string
 	UpdatedAt time.Time
 }
 
-// PrivateIndexEntry is one observer-view entry of a private message
-// (R3.8). It is NEVER included in any agent's prompt (anti-leak rule).
+// PrivateIndexEntry is one observer-view entry of a private message.
+// It is NEVER included in any agent's prompt (anti-leak rule).
 type PrivateIndexEntry struct {
 	EventID   string    `json:"event_id"`
 	Seq       int64     `json:"seq"`
@@ -220,13 +220,13 @@ type Hub struct {
 	q       queue.Queue
 	dataDir string
 
-	mu             sync.Mutex // single serialized writer/mutator (R3.4, R3.11)
+	mu             sync.Mutex // single serialized writer/mutator
 	streamSeq      map[types.StreamID]int64
-	eventSeq       map[string]int64 // event_id -> seq (R3.10 identity dedup, conflict base)
+	eventSeq       map[string]int64 // event_id -> seq (identity dedup, conflict base)
 	eventCommit    map[string]int64 // event_id -> global commit order (cross-stream total order)
 	commitCounter  int64
 	state          map[string]stateEntry
-	applied        map[string]struct{} // action_id -> applied (R3.6 idempotency)
+	applied        map[string]struct{} // action_id -> applied (idempotency)
 	agentState     map[string]types.AgentState
 	privateMsgs    []PrivateIndexEntry
 	wakeAt         map[string]time.Time
@@ -269,7 +269,7 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 		goalReachedCh: make(chan GoalProgress, 1),
 	}
 	// Rebuild stream counters and identity indexes from durable events
-	// (R3.12 startup reconciliation; also covers crash recovery, R6.1).
+	// (startup reconciliation; also covers crash recovery).
 	for _, stream := range h.candidateStreams() {
 		key := storage.StreamKey{Session: cfg.SessionID, Stream: stream}
 		objs, err := store.ListAfter(ctx, key, 0, 0)
@@ -283,14 +283,14 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 				return nil, fmt.Errorf("world: corrupt event at %s seq %d: %w", stream, o.Seq, err)
 			}
 			if ev.SchemaVersion != types.SchemaVersion {
-				return nil, fmt.Errorf("world: event schema version %d at %s seq %d unsupported (current %d); migration required (R6.6)",
+				return nil, fmt.Errorf("world: event schema version %d at %s seq %d unsupported (current %d); migration required",
 					ev.SchemaVersion, stream, o.Seq, types.SchemaVersion)
 			}
 			h.eventSeq[ev.EventID] = o.Seq
 			if o.Seq >= next {
 				next = o.Seq + 1
 			}
-			// World-state index rebuild (R3.12): the current value of
+			// World-state index rebuild: the current value of
 			// every key comes from its latest committed state event, so a
 			// resumed session sees the same observable world — and goal
 			// evaluation on replay reaches the same result (evaluation
@@ -304,7 +304,7 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 			}
 			// Durable goal lifecycle events: a recorded
 			// goal_reached means the ending sequence already started —
-			// resume completes it without a second event (R3.6), and a
+			// resume completes it without a second event, and a
 			// recorded goal_lost clears any in-memory hold.
 			if types.IsGoalEventType(ev.EventType) && cfg.Goal != nil {
 				var gpl types.GoalEventPayload
@@ -444,9 +444,9 @@ func (h *Hub) Config() SessionConfig {
 }
 
 // Append validates and commits an event: it allocates the stream_seq
-// (single serialized writer, R3.4), persists the immutable object, updates
-// projections, then pushes in-process wake-up signals (R3.5, D1). It is
-// idempotent on event identity (R3.10).
+// (single serialized writer), persists the immutable object, updates
+// projections, then pushes in-process wake-up signals. It is
+// idempotent on event identity.
 func (h *Hub) Append(ctx context.Context, ev types.Event) (types.Event, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -464,7 +464,7 @@ func (h *Hub) commitLocked(ctx context.Context, ev types.Event, reason queue.Rea
 	if ev.EventID == "" {
 		ev.EventID = types.NewEventID()
 	}
-	// Identity dedup (R3.10): re-committing a known event is a no-op.
+	// Identity dedup: re-committing a known event is a no-op.
 	if seq, ok := h.eventSeq[ev.EventID]; ok {
 		ev.StreamSeq = seq
 		ev.SessionID = h.cfg.SessionID
@@ -498,14 +498,14 @@ func (h *Hub) commitLocked(ctx context.Context, ev types.Event, reason queue.Rea
 	h.eventCommit[ev.EventID] = h.commitCounter
 	h.metrics.recordCommit()
 
-	// World-state index update for state changes (R3.9, R3.11).
+	// World-state index update for state changes.
 	if ev.EventType == types.EventStateChange {
 		var pl types.StateChangePayload
 		if err := json.Unmarshal(ev.Payload, &pl); err == nil {
 			h.state[pl.Key] = stateEntry{Value: pl.Value, Seq: seq, CommitSeq: h.commitCounter, Writer: ev.Actor, UpdatedAt: ev.CreatedAt}
 		}
 	}
-	// Observer-only private index (R3.8): maintained for the observer,
+	// Observer-only private index: maintained for the observer,
 	// never exposed to agent prompts.
 	if types.IsPrivate(ev.StreamID) && isPrivateMessageEvent(ev.EventType) {
 		var pl types.PrivateNotePayload
@@ -517,14 +517,14 @@ func (h *Hub) commitLocked(ctx context.Context, ev types.Event, reason queue.Rea
 			})
 		}
 	}
-	// Projections are mutable and reconstructable (R3.2); a projection
+	// Projections are mutable and reconstructable; a projection
 	// failure never fails a commit and is repaired by RebuildProjections.
 	h.updateProjections(ev)
 
 	h.dispatchWakesLocked(ev, reason)
 
 	// Goal evaluation runs after the commit, inside this serialized
-	// path (R3.11): it sees a consistent snapshot and may commit the
+	// path: it sees a consistent snapshot and may commit the
 	// durable goal events with the same lock held.
 	if ev.EventType != types.EventLifecycle && !types.IsGoalEventType(ev.EventType) {
 		evt := ev
@@ -568,8 +568,8 @@ func (h *Hub) validateEnvelopeLocked(ev *types.Event) error {
 }
 
 // dispatchWakesLocked pushes content-free wake-up signals in-process at
-// commit time (R3.5, D1). Wake-up delivery is never the sole mechanism for
-// event processing (R3.3): recovery comes from cursors + reconciliation.
+// commit time. Wake-up delivery is never the sole mechanism for
+// event processing: recovery comes from cursors + reconciliation.
 func (h *Hub) dispatchWakesLocked(ev types.Event, reason queue.Reason) {
 	targets := h.wakeTargetsLocked(ev)
 	now := time.Now()
@@ -604,7 +604,7 @@ func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
 			return out
 		}
 		// Goal key and endorsement keys wake EVERY agent regardless of
-		// state subscriptions (R3.9 extension): progress
+		// state subscriptions: progress
 		// toward the goal is public to the room.
 		if h.cfg.Goal != nil && (pl.Key == h.cfg.Goal.Key || types.IsEndorseNamespace(pl.Key)) {
 			out := make([]string, len(h.cfg.Agents))
@@ -622,7 +622,7 @@ func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
 	return nil
 }
 
-// interestedIn implements the state subscription index (R3.9),
+// interestedIn implements the state subscription index,
 // reconstructed from session configuration.
 func (h *Hub) interestedIn(agent, key string) bool {
 	subs, ok := h.cfg.Subscriptions[agent]
@@ -637,14 +637,14 @@ func (h *Hub) interestedIn(agent, key string) bool {
 	return false
 }
 
-// ReadResult is the outcome of one authorized read cycle (R3.4).
+// ReadResult is the outcome of one authorized read cycle.
 type ReadResult struct {
 	Batches map[types.StreamID][]types.Event
 	Cursors map[types.StreamID]int64 // cursor position before the read
 }
 
 // subscribedStreams returns the streams an agent is authorized to read
-// (R2.7: access control is centralized here; agent code never touches
+// (access control is centralized here; agent code never touches
 // storage).
 func (h *Hub) subscribedStreams(agentID string) []types.StreamID {
 	streams := []types.StreamID{types.StreamPublic, types.StreamState, types.StreamInterventions}
@@ -656,7 +656,7 @@ func (h *Hub) subscribedStreams(agentID string) []types.StreamID {
 
 // ReadUnread returns the events after each of the agent's persisted
 // cursors on its subscribed streams. It is the ONLY read path available to
-// agent code (R2.7).
+// agent code.
 func (h *Hub) ReadUnread(ctx context.Context, agentID string) (*ReadResult, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -692,7 +692,7 @@ func (h *Hub) ReadUnread(ctx context.Context, agentID string) (*ReadResult, erro
 
 // ListEventsAfter is an authorized read of one stream after a sequence
 // number. Private streams are readable only by their recipient; a
-// private-sent stream only by its sender (R2.7). The
+// private-sent stream only by its sender. The
 // observer reads streams through its own privileged interface.
 func (h *Hub) ListEventsAfter(ctx context.Context, agentID string, stream types.StreamID, afterSeq int64, limit int) ([]types.Event, error) {
 	if types.IsPrivate(stream) {
@@ -728,8 +728,8 @@ func (h *Hub) listStream(ctx context.Context, stream types.StreamID, afterSeq in
 	return out, nil
 }
 
-// ValidationError is a deterministic validation failure (R2.3, R4.4 layer
-// 1). LLM-based checks are a deferred hook and never authoritative.
+// ValidationError is a deterministic validation failure.
+// LLM-based checks are a deferred hook and never authoritative.
 type ValidationError struct {
 	Code    string
 	Message string
@@ -742,7 +742,7 @@ func validationErr(code, format string, args ...any) error {
 }
 
 // ValidateAction enforces the action schema, permissions and argument
-// bounds BEFORE any application (R2.3). Invalid actions are never partially
+// bounds BEFORE any application. Invalid actions are never partially
 // applied.
 func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 	h.mu.Lock()
@@ -816,7 +816,7 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 }
 
 // checkStateKeyLocked enforces the reserved endorsement namespace rules
-// on a change_state write, centrally and BEFORE any application (R2.3): keys containing "/" exist only for endorsements of
+// on a change_state write, centrally and BEFORE any application: keys containing "/" exist only for endorsements of
 // the configured goal; an agent writes only its OWN endorsement key; an
 // endorsement value is null (withdrawal) or a value the goal allows.
 // Caller must hold h.mu.
@@ -850,12 +850,12 @@ func isJSONNull(value json.RawMessage) bool {
 
 // ApplyOutcome reports the result of an idempotent action application.
 type ApplyOutcome struct {
-	Duplicate bool          // action was already applied; this was a no-op (R3.6)
+	Duplicate bool          // action was already applied; this was a no-op
 	Events    []types.Event // events committed by this application
 }
 
 // PersistDecision durably records a decision at its current lifecycle
-// stage (R3.6). Stage transitions are persisted by rewriting the record.
+// stage. Stage transitions are persisted by rewriting the record.
 func (h *Hub) PersistDecision(ctx context.Context, d *types.Decision) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -875,7 +875,7 @@ func (h *Hub) persistDecisionLocked(ctx context.Context, d *types.Decision) erro
 }
 
 // SetPendingDecision records in-progress work in the checkpoint so
-// recovery can resume unfinished work (R3.6, R4.3).
+// recovery can resume unfinished work.
 func (h *Hub) SetPendingDecision(ctx context.Context, agentID string, d *types.Decision) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -893,9 +893,9 @@ func (h *Hub) SetPendingDecision(ctx context.Context, agentID string, d *types.D
 	return h.saveCheckpoint(ctx, cp)
 }
 
-// SavePendingRead persists the EVENTS_READ stage of the lifecycle (R3.6):
+// SavePendingRead persists the EVENTS_READ stage of the lifecycle:
 // a crash before a decision exists leaves durable evidence, so recovery
-// re-runs the cycle (the interrupted LLM request may be repeated, R4.3).
+// re-runs the cycle (the interrupted LLM request may be repeated).
 func (h *Hub) SavePendingRead(ctx context.Context, agentID string, ranges []types.CursorRange) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -914,9 +914,9 @@ func (h *Hub) SavePendingRead(ctx context.Context, agentID string, ranges []type
 }
 
 // ApplyDecision applies a validated decision idempotently via its stable
-// action_id (R3.6): re-applying an already-applied action is a no-op, not
+// action_id: re-applying an already-applied action is a no-op, not
 // a duplicate. Events derived from actions carry deterministic event IDs,
-// so a re-commit after a crash is recognized by event identity (R3.10).
+// so a re-commit after a crash is recognized by event identity.
 func (h *Hub) ApplyDecision(ctx context.Context, d types.Decision) (ApplyOutcome, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1045,15 +1045,15 @@ func isPrivateMessageEvent(t types.EventType) bool {
 
 // commitPrivateLocked commits a private message as THREE immutable events
 // in this locked commit: the private
-// event under events/private/<recipient>/, the public stub (R3.8, R5.2),
+// event under events/private/<recipient>/, the public stub,
 // and a sender copy under events/private-sent/<sender>/ so the sender
 // sees its own sent text later. The message text lives only in the
 // private event, the sender copy and the observer index; the public log
 // gets a stub only. The two private actions (note: a matter of record;
 // whisper: spoken in confidence) share this path and differ only in event
 // type, event-ID prefix and stub wording. Event IDs stay deterministic per
-// action (R3.6/R3.10), so a crash between any of the three commits is
-// repaired idempotently on restart (R3.12), and the note/whisper variants
+// action, so a crash between any of the three commits is
+// repaired idempotently on restart, and the note/whisper variants
 // keep their historical IDs so old sessions reconcile unchanged.
 func (h *Hub) commitPrivateLocked(ctx context.Context, d types.Decision, outcome *ApplyOutcome) error {
 	evType := types.EventPrivateNote
@@ -1138,7 +1138,7 @@ func (h *Hub) commitPrivateLocked(ctx context.Context, d types.Decision, outcome
 }
 
 // ApplyChangeState is the exported single serialized world-state mutation
-// path (R3.11). causedBy are the event IDs the write was decided against;
+// path. causedBy are the event IDs the write was decided against;
 // if the key changed after those, the per-key conflict policy applies:
 // last-writer-wins with the conflict recorded as an event, or rejection.
 func (h *Hub) ApplyChangeState(ctx context.Context, agent, key string, value json.RawMessage, causedBy []string, actionID string) (types.Event, error) {
@@ -1165,7 +1165,7 @@ func (h *Hub) applyChangeStateLocked(ctx context.Context, d types.Decision) (typ
 		// Closing turns: the outcome cannot be undone.
 		return types.Event{}, errors.New("world: the session goal is reached; world state is final during closing turns")
 	}
-	// Central re-check (R2.3) for every application path — including the
+	// Central re-check for every application path — including the
 	// observer's ApplyChangeState, where an intervention may set the goal
 	// key but may NOT endorse on an agent's behalf.
 	if err := h.checkStateKeyLocked(d.AgentID, key, d.Action.Value); err != nil {
@@ -1175,7 +1175,7 @@ func (h *Hub) applyChangeStateLocked(ctx context.Context, d types.Decision) (typ
 	conflict := false
 	var superseded int64
 	if had && len(d.TriggerEvents) > 0 {
-		// Conflict detection uses the GLOBAL commit order (R3.11): stream
+		// Conflict detection uses the GLOBAL commit order: stream
 		// seqs are per-stream counters and must not be compared across
 		// streams. The key conflicts when it changed after the newest event
 		// the decision was made against.
@@ -1218,10 +1218,10 @@ func (h *Hub) applyChangeStateLocked(ctx context.Context, d types.Decision) (typ
 	return ev, nil
 }
 
-// AdvanceCursor persists the CURSOR_ADVANCED lifecycle stage (R3.6):
+// AdvanceCursor persists the CURSOR_ADVANCED lifecycle stage:
 // cursors move to the processed ranges and pending work is cleared. Cursor
 // advancement never makes an unapplied action unrecoverable: recovery
-// inspects persisted lifecycle state first (R3.6).
+// inspects persisted lifecycle state first.
 func (h *Hub) AdvanceCursor(ctx context.Context, agentID string, ranges []types.CursorRange) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1283,8 +1283,7 @@ func (h *Hub) loadCheckpoint(ctx context.Context, agentID string) (*types.Checkp
 	return cp, nil
 }
 
-// PendingWork is unfinished durable work recovered at startup (R3.6,
-// R4.3, R6.1).
+// PendingWork is unfinished durable work recovered at startup.
 type PendingWork struct {
 	AgentID    string
 	Checkpoint types.Checkpoint
@@ -1292,7 +1291,7 @@ type PendingWork struct {
 }
 
 // RecoverPending scans durable decision records and checkpoints for
-// unfinished lifecycle work (R3.6). It is idempotent.
+// unfinished lifecycle work. It is idempotent.
 func (h *Hub) RecoverPending(ctx context.Context) ([]PendingWork, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1303,7 +1302,7 @@ func (h *Hub) RecoverPending(ctx context.Context) ([]PendingWork, error) {
 			return nil, err
 		}
 		// Durable evidence of unfinished work is the checkpoint's pending
-		// stage (R3.6): every cycle persists EVENTS_READ before deciding,
+		// stage: every cycle persists EVENTS_READ before deciding,
 		// and CURSOR_ADVANCED clears it only after the full lifecycle
 		// completed. A decision record alone never implies unfinished work
 		// (an applied-and-advanced decision keeps its record forever).
@@ -1325,7 +1324,7 @@ func (h *Hub) RecoverPending(ctx context.Context) ([]PendingWork, error) {
 }
 
 // Reconcile compares agent cursors against durable event streams and
-// re-enqueues wake-ups for any unread events (R3.3, R3.12). It covers
+// re-enqueues wake-ups for any unread events. It covers
 // crash recovery (cursor-advance and commit are separate writes) and is
 // idempotent: a second run changes nothing.
 func (h *Hub) Reconcile(ctx context.Context) error {
@@ -1359,7 +1358,7 @@ func (h *Hub) Reconcile(ctx context.Context) error {
 }
 
 // TransitionSession records a session lifecycle transition as a durable
-// event (R2.8) and updates session.json.
+// event and updates session.json.
 func (h *Hub) TransitionSession(ctx context.Context, to types.SessionState, reason string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1391,7 +1390,7 @@ func (h *Hub) TransitionSession(ctx context.Context, to types.SessionState, reas
 	return h.records.WriteSessionConfig(ctx, data)
 }
 
-// TransitionAgent records an agent lifecycle transition (R2.9) as a
+// TransitionAgent records an agent lifecycle transition as a
 // durable event and persists it in the agent's checkpoint.
 func (h *Hub) TransitionAgent(ctx context.Context, agentID string, to types.AgentState, reason string) error {
 	h.mu.Lock()
@@ -1433,9 +1432,9 @@ func (h *Hub) TransitionAgent(ctx context.Context, agentID string, to types.Agen
 	return nil
 }
 
-// SetAgentSleep durably records voluntary suspension (R2.4, R2.9): WAITING
+// SetAgentSleep durably records voluntary suspension: WAITING
 // with an optional agent-controlled sleep deadline. A WAITING agent does
-// not prevent session completion (R2.9).
+// not prevent session completion.
 func (h *Hub) SetAgentSleep(ctx context.Context, agentID string, until *time.Time) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1461,7 +1460,7 @@ func (h *Hub) SetAgentSleep(ctx context.Context, agentID string, until *time.Tim
 	return h.saveCheckpoint(ctx, cp)
 }
 
-// AgentStates returns a copy of the agent lifecycle states (R2.9).
+// AgentStates returns a copy of the agent lifecycle states.
 func (h *Hub) AgentStates() map[string]types.AgentState {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1483,7 +1482,7 @@ func (h *Hub) SessionStatus() (types.SessionState, string) {
 	return h.cfg.SessionState, h.endReason
 }
 
-// InjectIntervention is the external event injection API (R4.5): it
+// InjectIntervention is the external event injection API: it
 // publishes an intervention object to events/interventions/, validates the
 // schema, processes idempotently by external ID, and preserves an audit
 // record (the event itself). Interventions do not bypass privacy or event
@@ -1528,18 +1527,18 @@ func (h *Hub) InjectIntervention(ctx context.Context, source, externalID, text s
 	return out, false, nil
 }
 
-// WriteArtifact stores an observer-controlled session artifact (R5.1).
+// WriteArtifact stores an observer-controlled session artifact.
 func (h *Hub) WriteArtifact(ctx context.Context, name string, data []byte) error {
 	return h.records.WriteRecord(ctx, "artifacts", "", name, data)
 }
 
-// AppendArtifact appends to an observer-controlled session artifact
-// (R5.1): append-only logs like consolidation_errors.jsonl.
+// AppendArtifact appends to an observer-controlled session artifact:
+// append-only logs like consolidation_errors.jsonl.
 func (h *Hub) AppendArtifact(ctx context.Context, name string, data []byte) error {
 	return h.records.AppendRecord(ctx, "artifacts", "", name, data)
 }
 
-// StateView is one key's current world-state value (R3.2 projection).
+// StateView is one key's current world-state value (projection).
 type StateView struct {
 	Value     json.RawMessage `json:"value"`
 	Seq       int64           `json:"seq"`
@@ -1547,8 +1546,8 @@ type StateView struct {
 	UpdatedAt time.Time       `json:"updated_at"`
 }
 
-// StateSnapshot returns the current world-state snapshot (observable world,
-// R2.6).
+// StateSnapshot returns the current world-state snapshot (observable
+// world).
 func (h *Hub) StateSnapshot() map[string]StateView {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1559,20 +1558,20 @@ func (h *Hub) StateSnapshot() map[string]StateView {
 	return out
 }
 
-// Metrics returns the session metrics collector (R5.6).
+// Metrics returns the session metrics collector.
 func (h *Hub) Metrics() *Metrics { return &h.metrics }
 
-// RecordValidationRetry counts a bounded validation/repair attempt (R5.6).
+// RecordValidationRetry counts a bounded validation/repair attempt.
 func (h *Hub) RecordValidationRetry() { h.metrics.recordValidationRetry() }
 
-// RecordProcessError counts a processing error (R5.6).
+// RecordProcessError counts a processing error.
 func (h *Hub) RecordProcessError() { h.metrics.recordError() }
 
-// RecordRecoveryAttempt counts a crash-recovery resume (R5.6, R6.1).
+// RecordRecoveryAttempt counts a crash-recovery resume.
 func (h *Hub) RecordRecoveryAttempt() { h.metrics.recordRecovery() }
 
 // BeginCycle is called by an agent at the start of a processing cycle. It
-// records event-to-wake-up latency (R5.6): durable commit time -> agent
+// records event-to-wake-up latency: durable commit time -> agent
 // cycle start, measured separately from LLM decision latency.
 func (h *Hub) BeginCycle(agentID string) {
 	h.mu.Lock()
@@ -1586,7 +1585,7 @@ func (h *Hub) BeginCycle(agentID string) {
 	}
 }
 
-// projectionPaths returns the projection file locations (R3.2).
+// projectionPaths returns the projection file locations.
 func (h *Hub) projectionPaths() (transcript, stateSnap, privateIndex string) {
 	base := filepath.Join(h.dataDir, h.cfg.SessionID, "projections")
 	return filepath.Join(base, "public", "conversation.md"),

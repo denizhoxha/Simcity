@@ -25,14 +25,14 @@ import (
 //   - Supersede-with-reference; nothing is overwritten (append-only).
 //   - At most one consolidation call per cycle, with a maximum input
 //     size; the "consolidated up to" cursor lives in the checkpoint
-//     (R4.3), so a crash resumes by REUSING stored entries.
+//    so a crash resumes by REUSING stored entries.
 //   - A failed or invalid response is bounded by the repair limit, then
 //     skipped with an error record; the decision call still proceeds.
-//   - Consolidation calls count against the session budget (R5.6) and
+//   - Consolidation calls count against the session budget and
 //     are reported separately from decision calls.
 
 // ConsolidationPromptVersion identifies the consolidation prompt
-// generation (recorded in every entry, R5.3). v2 shows the agent's
+// generation (recorded in every entry). v2 shows the agent's
 // current notes so supersession is reachable at all: v1 never
 // showed note IDs, so supersedes could only ever be a guess.
 const ConsolidationPromptVersion = "corridor-consolidation-v2"
@@ -54,7 +54,7 @@ const (
 	ConsolidationDone ConsolidationOutcome = iota
 	// ConsolidationNothing: no unconsolidated events (nothing to do).
 	ConsolidationNothing
-	// ConsolidationBudgetBlocked: BeginLLMCall refused (R5.6 hard caps).
+	// ConsolidationBudgetBlocked: BeginLLMCall refused (hard caps).
 	ConsolidationBudgetBlocked
 	// ConsolidationFailed: backend error or bounded repair exhausted;
 	// an error record was written durably.
@@ -89,8 +89,8 @@ type consolidationResponse struct {
 }
 
 // consolidationStreams lists the streams whose events may enter a
-// consolidation window: everything the agent is authorized to read
-// (R2.7). Private-sent copies are included: they are the agent's own.
+// consolidation window: everything the agent is authorized to read.
+// Private-sent copies are included: they are the agent's own.
 func consolidationStreams(agentID string) []types.StreamID {
 	return []types.StreamID{
 		types.StreamPublic, types.StreamState, types.StreamInterventions,
@@ -311,7 +311,7 @@ func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (Consolid
 		return ConsolidationDone, nil
 	}
 	// Bounded repair exhausted: skip with an error record; the decision
-	// call still proceeds (R4.4 safe path for consolidation).
+	// call still proceeds (safe path for consolidation).
 	a.consolidationErrorRecord(ctx, "invalid consolidation response: "+strings.Join(lastErrs, "; "))
 	return ConsolidationFailed, nil
 }
@@ -377,7 +377,7 @@ func parseConsolidation(content string, windowIDs map[string]bool, currentNotes 
 	return entry, nil
 }
 
-// consolidationErrorRecord durably keeps a skipped consolidation (R5.6).
+// consolidationErrorRecord durably keeps a skipped consolidation.
 func (a *Agent) consolidationErrorRecord(ctx context.Context, cause string) {
 	a.hub.RecordProcessError()
 	line, _ := json.Marshal(map[string]any{

@@ -13,13 +13,13 @@ import (
 	"corridor/types"
 )
 
-// Bounded consolidation storage (R4.2): the per-agent
+// Bounded consolidation storage: the per-agent
 // memory index <session>/memory/<agent>/index.jsonl is append-only. All
-// access is centralized here (R2.7): an agent's code path can only reach
+// access is centralized here: an agent's code path can only reach
 // its OWN index through these methods.
 
 // AppendMemoryEntry appends one memory entry to the agent's index. The
-// world module is the single serialized writer (R3.4, R6.3).
+// world module is the single serialized writer.
 func (h *Hub) AppendMemoryEntry(ctx context.Context, agentID string, entry types.MemoryEntry) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -38,7 +38,7 @@ func (h *Hub) AppendMemoryEntry(ctx context.Context, agentID string, entry types
 }
 
 // ListMemories returns the agent's memory entries in append order. An
-// agent may read only its OWN index (R2.7); the observer may read any
+// agent may read only its OWN index; the observer may read any
 // agent's index through Observer.Memories.
 func (h *Hub) ListMemories(ctx context.Context, agentID string) ([]types.MemoryEntry, error) {
 	h.mu.Lock()
@@ -75,7 +75,7 @@ func (h *Hub) listMemoriesLocked(ctx context.Context, agentID string) ([]types.M
 }
 
 // AdvanceMemoryCursors records the consolidation resume point per stream
-// in the agent's checkpoint (R4.3 memory references/version). Cursors
+// in the agent's checkpoint (memory references/version). Cursors
 // only move forward; the update is idempotent.
 func (h *Hub) AdvanceMemoryCursors(ctx context.Context, agentID string, cursors map[string]int64) error {
 	h.mu.Lock()
@@ -99,7 +99,7 @@ func (h *Hub) AdvanceMemoryCursors(ctx context.Context, agentID string, cursors 
 	return h.saveCheckpoint(ctx, cp)
 }
 
-// Memories returns the agent's memory entries (observer view, R2.7).
+// Memories returns the agent's memory entries (observer view).
 func (o *Observer) Memories(ctx context.Context, agentID string) ([]types.MemoryEntry, error) {
 	o.h.mu.Lock()
 	defer o.h.mu.Unlock()

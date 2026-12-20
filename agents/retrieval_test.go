@@ -152,7 +152,7 @@ func TestSelectionRespectsBudget(t *testing.T) {
 }
 
 // Selection never produces an event the caller did not pass in: no
-// unauthorized event can ever be a candidate (R2.7 by construction).
+// unauthorized event can ever be a candidate (by construction).
 func TestSelectionOnlyFromGivenCandidates(t *testing.T) {
 	pb := budgetCfg()
 	cands := []retrievalCandidate{

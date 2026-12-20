@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// ActionType is the agent decision vocabulary (R2.3): exactly one action
+// ActionType is the agent decision vocabulary: exactly one action
 // per decision, strict versioned JSON schema.
 type ActionType string
 
@@ -18,7 +18,7 @@ const (
 	ActionStop        ActionType = "stop"
 )
 
-// Action is the wire form an LLM must return (R2.3):
+// Action is the wire form an LLM must return:
 //
 //	{"schema_version":1,"action":"say","text":"..."}
 //	{"schema_version":1,"action":"note","to":"<agent>","text":"..."}
@@ -36,8 +36,7 @@ type Action struct {
 	SleepMS       int64           `json:"sleep_ms,omitempty"` // wait (agent-controlled, SQ-02)
 }
 
-// ValidationResult records deterministic validation outcomes (R4.4,
-// R5.3). LLM-based checks are a deferred hook, never the sole
+// ValidationResult records deterministic validation outcomes. LLM-based checks are a deferred hook, never the sole
 // privacy enforcement.
 type ValidationResult struct {
 	OK       bool     `json:"ok"`
@@ -46,7 +45,7 @@ type ValidationResult struct {
 	Fallback bool     `json:"fallback,omitempty"` // safe-path wait used after repair exhaustion
 }
 
-// Decision is the durable decision record (R2.3, R3.6). It carries a
+// Decision is the durable decision record. It carries a
 // unique decision_id and action_id, the validated action, triggering event
 // IDs / cursor ranges, lifecycle stage, and model metadata.
 type Decision struct {
@@ -59,7 +58,7 @@ type Decision struct {
 	CursorRanges  []CursorRange     `json:"cursor_ranges,omitempty"`
 	Stage         ProcessingStage   `json:"stage"`
 	Validation    *ValidationResult `json:"validation,omitempty"`
-	Failed        string            `json:"failed,omitempty"` // terminal apply rejection (R3.11 reject policy)
+	Failed        string            `json:"failed,omitempty"` // terminal apply rejection (reject policy)
 	Model         string            `json:"model,omitempty"`
 	PromptVersion string            `json:"prompt_version,omitempty"`
 	ConfigVersion string            `json:"config_version,omitempty"`
