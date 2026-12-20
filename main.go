@@ -52,6 +52,7 @@ func main() {
 		probeLegacy    = flag.Bool("probe-legacy", false, "probe: score the pre-STEP-1 prompt builder baseline")
 		probeTotal     = flag.Int("probe-total-tokens", 0, "probe: override the prompt budget total (0 = session config); observer experiment for M1 selection")
 		probeLLM       = flag.Bool("probe-llm", false, "probe: also score with the LLM endpoint (-llm-url)")
+		consAbove      = flag.Int("consolidate-above", 0, "new sessions only: override the in-cycle consolidation trigger (tokens; 0 = default 1500); observer experiment for M2 supersession")
 	)
 	flag.Parse()
 
@@ -137,6 +138,14 @@ func main() {
 			Timeout:     120 * time.Second,
 			MaxRetries:  2,
 		},
+	}
+	if *consAbove > 0 {
+		// Observer experiment (M2 supersession): the trigger threshold is
+		// part of the prompt budget config recorded for a NEW session; on
+		// resume the durable session config stays authoritative.
+		pb := agents.DefaultPromptBudget()
+		pb.ConsolidateAbove = *consAbove
+		cfg.PromptBudget = pb
 	}
 
 	runner, err := agents.NewRunner(ctx, cfg)
