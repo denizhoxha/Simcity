@@ -58,8 +58,8 @@ func TestWhisperActionCommitsAndWakesRecipient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("apply whisper: %v", err)
 	}
-	if len(out.Events) != 2 {
-		t.Fatalf("whisper applied %d events, want 2 (private + stub)", len(out.Events))
+	if len(out.Events) != 3 {
+		t.Fatalf("whisper applied %d events, want 3 (private + stub + sender copy)", len(out.Events))
 	}
 	if out.Events[0].EventType != types.EventPrivateWhisper {
 		t.Fatalf("private event = %q, want private_whisper", out.Events[0].EventType)

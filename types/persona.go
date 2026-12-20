@@ -117,12 +117,17 @@ type Checkpoint struct {
 	AgentState     AgentState       `json:"agent_state"`
 	PersonaVersion string           `json:"persona_version"`
 	Cursors        map[string]int64 `json:"cursors"` // stream string -> last processed seq (-1 = none)
-	Pending        *PendingDecision `json:"pending,omitempty"`
-	SleepUntil     *time.Time       `json:"sleep_until,omitempty"`
-	MemoryRef      string           `json:"memory_ref,omitempty"` // M4 hook (R4.2), unused in v1
-	ModelSettings  ModelSettings    `json:"model_settings"`
-	UpdatedAt      time.Time        `json:"updated_at"`
-	SchemaVersion  int              `json:"schema_version"`
+	// MemoryCursors records, per stream, the last event seq included in a
+	// consolidation pass (R4.3 "memory references/version"): the resume
+	// point for bounded consolidation. Missing stream = nothing
+	// consolidated (-1).
+	MemoryCursors map[string]int64 `json:"memory_cursors,omitempty"`
+	Pending       *PendingDecision `json:"pending,omitempty"`
+	SleepUntil    *time.Time       `json:"sleep_until,omitempty"`
+	MemoryRef     string           `json:"memory_ref,omitempty"` // M4 hook (R4.2), unused in v1
+	ModelSettings ModelSettings    `json:"model_settings"`
+	UpdatedAt     time.Time        `json:"updated_at"`
+	SchemaVersion int              `json:"schema_version"`
 }
 
 // PendingDecision identifies in-progress work for crash recovery (R3.6,

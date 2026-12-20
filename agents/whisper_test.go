@@ -32,8 +32,11 @@ func TestT8WhisperActionPrivacy(t *testing.T) {
 		llm.ScriptedResponse{Content: stopAction()},
 	)
 	bo := llm.NewScripted(llm.Config{},
-		llm.ScriptedResponse{MatchOn: secret, Content: sayAction("ack privately received")},
+		// Order matters: the private exchanges section keeps the whisper
+		// text in Bo's prompt forever (design v2 M0), so the ack marker —
+		// which only ever appears AFTER the first cycle — is matched first.
 		llm.ScriptedResponse{MatchOn: "ack privately received", Content: stopAction()},
+		llm.ScriptedResponse{MatchOn: secret, Content: sayAction("ack privately received")},
 		llm.ScriptedResponse{Content: waitAction(50)},
 	)
 	cy := llm.NewScripted(llm.Config{},
@@ -90,16 +93,13 @@ func TestT8WhisperActionPrivacy(t *testing.T) {
 		t.Fatalf("public whisper stubs = %d, want 1", stubs)
 	}
 
-	// Prompt-context privacy (T8): only the recipient's prompts contain the
-	// private text.
-	for name, b := range map[string]*llm.Scripted{"Ada": ada, "Bo": bo, "Cy": cy} {
-		if name == "Bo" {
-			continue
-		}
-		for _, call := range b.Calls() {
-			if strings.Contains(call.System+call.User, secret) {
-				t.Fatalf("private content leaked into %s's prompt (T8 violation)", name)
-			}
+	// Prompt-context privacy (T8, extended for design v2 M0): the private
+	// text appears only in the SENDER's prompt (its own sent copy under
+	// "You whispered to ...") and the RECIPIENT's prompt. A third agent
+	// never sees it.
+	for _, call := range cy.Calls() {
+		if strings.Contains(call.System+call.User, secret) {
+			t.Fatal("private content leaked into Cy's prompt (T8 violation)")
 		}
 	}
 	boSaw := false
@@ -110,6 +110,16 @@ func TestT8WhisperActionPrivacy(t *testing.T) {
 	}
 	if !boSaw {
 		t.Fatal("recipient Bo never saw the whisper — isolation too strict?")
+	}
+	// The sender sees its OWN sent text under the private exchanges section.
+	adaSawSent := false
+	for _, call := range ada.Calls() {
+		if strings.Contains(call.User, "You whispered to Bo: "+secret) {
+			adaSawSent = true
+		}
+	}
+	if !adaSawSent {
+		t.Fatal("sender Ada never saw her own sent whisper text")
 	}
 
 	// The public transcript shows the stub line only, never the text.

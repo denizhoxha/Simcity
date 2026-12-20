@@ -14,11 +14,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"corridor/llm"
 	"corridor/queue"
@@ -33,6 +35,61 @@ const (
 	ConfigVersion = "corridor-config-v1"
 )
 
+// DefaultEndPassTimeout bounds one agent's session-end consolidation
+// pass (issue #3).
+const DefaultEndPassTimeout = 120 * time.Second
+
+// EndPassReserve is the automatic session-end pass reserve (issue #3,
+// gap 4): one call per agent, two when carryover is on (consolidation
+// plus distillation) — but never more than a quarter of the session
+// call budget (rounded down, minimum 1 when a limit is set), so a small
+// session keeps most of its budget for decisions. When the cap binds,
+// agents are served in a fixed order and the rest are counted as
+// end_pass_skipped_budget. maxLLMCalls <= 0 means no cap: the reserve
+// is the uncapped base (callers only set a reserve when a cap exists).
+func EndPassReserve(nAgents int, carryover bool, maxLLMCalls int) int {
+	base := nAgents
+	if carryover {
+		base *= 2
+	}
+	if maxLLMCalls <= 0 {
+		return base
+	}
+	cap := maxLLMCalls / 4
+	if cap < 1 {
+		cap = 1
+	}
+	if base < cap {
+		return base
+	}
+	return cap
+}
+
+// DefaultPromptBudget is the prompt budget / retrieval scoring default
+// (design v2 sections 3/5): the shares are a starting guess to be tuned
+// with the recall probe, recorded in the session config at creation.
+// The total is 16000 by owner decision (2026-12-20): on the measured
+// 7-agent session 8000 left most addressed public messages as excerpts,
+// 16000 renders nearly everything as full text. A session keeps the
+// total recorded in its own config; only new sessions (and configs
+// written before the budget existed) get this default.
+func DefaultPromptBudget() types.PromptBudgetConfig {
+	return types.PromptBudgetConfig{
+		TotalTokens:         16000,
+		PrivateShare:        0.30,
+		PublicShare:         0.45,
+		NotesShare:          0.15,
+		CarryoverShare:      0.10,
+		CarryoverCap:        500,
+		WRecency:            1.0,
+		WRelevance:          2.0,
+		WSalience:           1.0,
+		RecencyTau:          20,
+		ConsolidateAbove:    1500,
+		ConsolidateMaxInput: 4000,
+	}
+}
+
 // RunnerConfig configures a Runner (the session host).
 type RunnerConfig struct {
 	DataDir        string
@@ -41,17 +98,37 @@ type RunnerConfig struct {
 	Personas       map[string]*types.Persona // loaded by the composition root (R2.2)
 	Backends       map[string]llm.Backend    // injected backends (tests/dry runs); nil -> OpenAI-compatible
 	LLM            llm.Config
-	ConflictPolicy string        // "lww" (default) | "reject" (R3.11)
-	PrivateChannel bool          // enable the note action (M3 private channel)
-	Budgets        types.Budgets // session execution budgets (R5.6, enforced)
-	Subscriptions  map[string][]string
-	ModelSettings  map[string]types.ModelSettings
+	ConflictPolicy string // "lww" (default) | "reject" (R3.11)
+	PrivateChannel bool   // enable the note action (M3 private channel)
+	// Carryover opts the session into cross-session agent memory
+	// (design v2 M4, off by default); recorded in session.json for a NEW
+	// session together with the starting file version per agent.
+	Carryover     bool
+	Budgets       types.Budgets // session execution budgets (R5.6, enforced)
+	Subscriptions map[string][]string
+	ModelSettings map[string]types.ModelSettings
 
 	MaxRepairAttempts      int // bounded repair on invalid output (R4.4); default 3
 	MaxConsecutiveFailures int // -> agent FAILED (R2.9); default 3
-	ContextWindow          int // public transcript digest size in prompts; default 80
+	ContextWindow          int // legacy public transcript digest size; still accepted for old configs, the public section is budget-driven now (design v2 M1)
 	RetryBackoff           time.Duration
 	SkipLLMCheck           bool // skip the R6.4 endpoint reachability diagnostic
+	// PromptBudget is the prompt budget / retrieval scoring config for a
+	// NEW session (recorded in session.json); zero -> DefaultPromptBudget.
+	// On resume the durable session config is authoritative.
+	PromptBudget types.PromptBudgetConfig
+
+	// EndPassReserve sizes the session-end consolidation reserve (issue
+	// #3, extension of R5.6): nil = automatic (EndPassReserve: one call
+	// per agent, two with carryover on — issue #8 — but never more than
+	// a quarter of MaxLLMCalls, gap 4), 0 = off, N = reserve N calls.
+	// Only the end pass may use the reserve; the total never exceeds
+	// MaxLLMCalls.
+	EndPassReserve *int
+	// EndPassTimeout bounds ONE agent's session-end consolidation pass
+	// (issue #3); a timeout is counted and does not block the other
+	// agents. Zero -> DefaultEndPassTimeout.
+	EndPassTimeout time.Duration
 
 	// FaultHook is a test seam for crash-recovery tests (R3.6, T5/T6):
 	// it is invoked at lifecycle points; returning an error simulates a
@@ -69,8 +146,14 @@ func (c *RunnerConfig) withDefaults() {
 	if c.ContextWindow <= 0 {
 		c.ContextWindow = 80
 	}
+	if c.PromptBudget.TotalTokens <= 0 {
+		c.PromptBudget = DefaultPromptBudget()
+	}
 	if c.RetryBackoff <= 0 {
 		c.RetryBackoff = 250 * time.Millisecond
+	}
+	if c.EndPassTimeout <= 0 {
+		c.EndPassTimeout = DefaultEndPassTimeout
 	}
 	if c.DataDir == "" {
 		c.DataDir = "corridor-data"
@@ -92,6 +175,7 @@ type Runner struct {
 	endCh     chan struct{}
 	endMu     sync.Mutex
 	endClosed bool
+	endReason string // why the session is ending; finalized in Run
 	mu        sync.Mutex
 	wg        sync.WaitGroup
 	crash     error
@@ -119,16 +203,36 @@ func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 		Agents:         names,
 		ConflictPolicy: cfg.ConflictPolicy,
 		PrivateChannel: cfg.PrivateChannel,
+		Carryover:      cfg.Carryover,
 		Budgets:        cfg.Budgets,
 		Subscriptions:  cfg.Subscriptions,
 		ModelSettings:  cfg.ModelSettings,
 		PromptVersion:  PromptVersion,
+		PromptBudget:   cfg.PromptBudget,
 	}
 	// On resume, the durable session config is authoritative; these options
 	// only apply to a newly created session.
 	hub, created, err := world.BootstrapSession(ctx, opts, q)
 	if err != nil {
 		return nil, err
+	}
+
+	// Session-end pass reserve (issue #3, extension of R5.6): decision
+	// calls stop early when a call budget is set, and only the end pass
+	// may use the reserve. Configurable; 0 turns it off. Run-level,
+	// never persisted in session.json.
+	if cfg.EndPassReserve != nil {
+		hub.SetEndPassReserve(*cfg.EndPassReserve)
+	} else if cfg.Budgets.MaxLLMCalls > 0 {
+		// Gap 4: the automatic reserve never takes more than a quarter of
+		// the call budget — a small session must not lose most of its
+		// decisions to the end pass. When the cap binds, agents are
+		// served in a fixed (name) order and the rest are counted as
+		// end_pass_skipped_budget.
+		reserve := EndPassReserve(len(names), hub.CarryoverEnabled(), cfg.Budgets.MaxLLMCalls)
+		hub.SetEndPassReserve(reserve)
+		log.Printf("corridor: session %s end-pass reserve: %d of %d max LLM calls reserved; %d remain for decision calls",
+			hub.SessionID(), reserve, cfg.Budgets.MaxLLMCalls, cfg.Budgets.MaxLLMCalls-reserve)
 	}
 
 	// Startup diagnostics (R6.4).
@@ -277,15 +381,153 @@ func (r *Runner) Run(ctx context.Context) error {
 		return nil
 	}
 	r.q.Close()
+	// Session-end ordering (design v2 M2, owner decision 3): metrics are
+	// written, then ONE bounded consolidation pass per non-FAILED agent,
+	// then metrics are written AGAIN so the artifact shows what the pass
+	// did (issue #3), and only then is the session marked terminal — and
+	// only when an end was actually requested (all agents done or an
+	// explicit request). A crash or graceful shutdown leaves the session
+	// resumable and skips both; a plain agent-exit without an end request
+	// keeps the old resumable semantics.
 	r.writeMetricsArtifact(context.Background())
 
 	if err := r.crashErr(); err != nil {
 		return fmt.Errorf("agents: simulated crash: %w", err)
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !r.endRequested() {
 		return nil
 	}
+	r.runEndConsolidation(context.Background())
+	r.writeMetricsArtifact(context.Background())
+	r.finalizeSession(context.Background())
 	return nil
+}
+
+// endRequested reports whether an end was requested (requestEnd fired).
+func (r *Runner) endRequested() bool {
+	r.endMu.Lock()
+	defer r.endMu.Unlock()
+	return r.endClosed
+}
+
+// runEndConsolidation runs the session-end consolidation pass: one
+// bounded pass per agent that is not FAILED (issue #3 — a STOPPED agent
+// still gets the pass; it is a runner-level memory operation, not an
+// agent cycle), each bounded in time, then — for opt-in sessions (M4) —
+// one carryover entry per agent. Every outcome is counted in the metrics
+// and logged; a consolidation failure never skips the carryover write
+// (carryover needs no model call).
+func (r *Runner) runEndConsolidation(ctx context.Context) {
+	states := r.hub.AgentStates()
+	for _, a := range r.agents {
+		if st, ok := states[a.id]; ok && st == types.AgentFailed {
+			continue // FAILED never resumes consolidation (R2.9)
+		}
+		outcome := r.runAgentEndPass(ctx, a)
+		r.hub.RecordEndPassOutcome(outcome)
+		log.Printf("corridor: session %s end pass %s: %s", r.hub.SessionID(), a.id, outcome)
+		if r.hub.CarryoverEnabled() {
+			// The carryover write is bounded in its own window and never
+			// skipped by the consolidation outcome (issue #3/#8): the
+			// distillation uses the end-pass reserve; refusal, failure or
+			// timeout falls back to the newest current note.
+			carryCtx, cancel := context.WithTimeout(ctx, r.cfg.EndPassTimeout)
+			err := r.writeCarryover(carryCtx, a)
+			cancel()
+			if err != nil {
+				r.hub.RecordProcessError()
+			}
+		}
+	}
+}
+
+// runAgentEndPass runs one agent's end-of-session consolidation pass with
+// the configured per-agent timeout and returns the outcome name for the
+// metrics. The pass may use the end-pass reserve; if any budget refuses
+// it, the pass is skipped and counted (never silent, issue #3).
+func (r *Runner) runAgentEndPass(ctx context.Context, a *Agent) string {
+	passCtx, cancel := context.WithTimeout(ctx, r.cfg.EndPassTimeout)
+	defer cancel()
+	outcome, err := a.consolidateOverflow(passCtx, true)
+	if passCtx.Err() != nil {
+		return "timeout"
+	}
+	if err != nil {
+		r.hub.RecordProcessError()
+		return "failed"
+	}
+	return outcome.String()
+}
+
+// writeCarryover writes ONE carryover entry per agent covering the whole
+// session (design v2 M4, issue #8): a distillation call over the agent's
+// current notes when it is affordable, otherwise the newest current note
+// as fallback — cut to the length cap only if it was written before the
+// cap existed. Existing carryover files are only appended to, never
+// rewritten. No memory entry -> nothing to carry over.
+func (r *Runner) writeCarryover(ctx context.Context, a *Agent) error {
+	current, _, err := a.currentNotes(ctx)
+	if err != nil {
+		return err
+	}
+	if len(current) == 0 {
+		return nil
+	}
+	if entry, outcome, derr := a.distillCarryover(ctx); derr == nil && outcome == carryoverDistilled {
+		if aerr := r.hub.AppendCarryover(ctx, a.id, entry); aerr != nil {
+			return aerr
+		}
+		r.hub.RecordCarryoverPath(true)
+		log.Printf("corridor: session %s carryover %s: distilled", r.hub.SessionID(), a.id)
+		return nil
+	}
+	// Fallback: the newest current note (current[] is newest-first).
+	src := current[0]
+	summary := src.Summary
+	if n := utf8.RuneCountInString(summary); n > MaxNoteSummaryChars {
+		// Legacy note written before the cap existed: cut it so the
+		// entry can render at the carryover cap (issue #8).
+		summary = cutSummaryToRunes(summary, MaxNoteSummaryChars-4)
+	}
+	if err := r.hub.AppendCarryover(ctx, a.id, types.CarryoverEntry{
+		MemoryID:   types.NewMemoryID(),
+		SessionID:  r.hub.SessionID(),
+		Kind:       types.CarryoverLesson,
+		Origin:     types.OriginInferred,
+		Summary:    summary,
+		Provenance: src.Provenance,
+		CreatedAt:  time.Now().UTC(),
+	}); err != nil {
+		return err
+	}
+	r.hub.RecordCarryoverPath(false)
+	log.Printf("corridor: session %s carryover %s: fallback (newest note)", r.hub.SessionID(), a.id)
+	return nil
+}
+
+// lastSpaceIndex returns the index of the last space in r, or -1.
+func lastSpaceIndex(r []rune) int {
+	for i := len(r) - 1; i >= 0; i-- {
+		if r[i] == ' ' {
+			return i
+		}
+	}
+	return -1
+}
+
+// finalizeSession marks the session terminal (R2.8) — AFTER the metrics
+// artifact and the end-of-session consolidation pass.
+func (r *Runner) finalizeSession(ctx context.Context) {
+	if st, _ := r.hub.SessionStatus(); st == types.SessionCompleted {
+		return
+	}
+	r.endMu.Lock()
+	reason := r.endReason
+	r.endMu.Unlock()
+	if reason == "" {
+		reason = "session finished"
+	}
+	_ = r.hub.TransitionSession(ctx, types.SessionCompleted, reason)
 }
 
 // allAgentsDone implements the R6.2/R2.9 completion rule: every agent is
@@ -320,12 +562,14 @@ func (r *Runner) requestEnd(ctx context.Context, reason string) {
 	if st, _ := r.hub.SessionStatus(); st == types.SessionCompleted {
 		return
 	}
-	if err := r.hub.TransitionSession(ctx, types.SessionCompleted, reason); err != nil {
-		// Another path may have completed it concurrently; that is fine.
-		if st2, _ := r.hub.SessionStatus(); st2 != types.SessionCompleted {
-			return
-		}
+	// The terminal transition is deferred to Run (finalizeSession) so the
+	// session-end consolidation pass happens after metrics and BEFORE the
+	// session is marked terminal (owner decision 3).
+	r.endMu.Lock()
+	if r.endReason == "" {
+		r.endReason = reason
 	}
+	r.endMu.Unlock()
 	r.closeEndOnce()
 }
 

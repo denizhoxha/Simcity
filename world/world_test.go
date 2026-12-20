@@ -725,8 +725,8 @@ func TestPrivateIsolationAtHub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("apply note: %v", err)
 	}
-	if len(out.Events) != 2 {
-		t.Fatalf("note applied %d events, want 2 (private + stub)", len(out.Events))
+	if len(out.Events) != 3 {
+		t.Fatalf("note applied %d events, want 3 (private + stub + sender copy)", len(out.Events))
 	}
 
 	// Recipient reads it; others cannot.

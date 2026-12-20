@@ -109,6 +109,19 @@ func runWithTimeout(t *testing.T, r *agents.Runner, d time.Duration) error {
 	}
 }
 
+// decisionCalls counts the Complete invocations that are DECISION calls,
+// excluding consolidation requests (the session-end pass makes extra
+// calls now; issue #3).
+func decisionCalls(b *llm.Scripted) int {
+	n := 0
+	for _, c := range b.Calls() {
+		if !strings.Contains(c.User, agents.ConsolidationMarker) {
+			n++
+		}
+	}
+	return n
+}
+
 func waitFor(t *testing.T, d time.Duration, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(d)
@@ -297,8 +310,8 @@ func TestT10SuspensionEarlyWakeByEvent(t *testing.T) {
 	if states["Ada"] != types.AgentStopped || states["Bo"] != types.AgentStopped {
 		t.Fatalf("states = %v", states)
 	}
-	if ada.CallCount() != 2 {
-		t.Fatalf("Ada calls = %d, want 2 (sleep consumed no extra calls)", ada.CallCount())
+	if n := decisionCalls(ada); n != 2 {
+		t.Fatalf("Ada decision calls = %d, want 2 (sleep consumed no extra calls)", n)
 	}
 }
 
@@ -475,9 +488,10 @@ func TestT13CrashAndSessionReconstruction(t *testing.T) {
 		t.Fatalf("public events after recovery = %d, want 2 (no duplicates)", len(public2))
 	}
 	// The crashed decision was NOT re-decided: recovery resumed from the
-	// persisted lifecycle, so only the two post-recovery cycles ran.
-	if ada2.CallCount() != 2 {
-		t.Fatalf("post-recovery calls = %d, want 2 (recovery must not redo applied work)", ada2.CallCount())
+	// persisted lifecycle, so only the two post-recovery DECISION cycles
+	// ran (the session-end pass may add consolidation calls; issue #3).
+	if n := decisionCalls(ada2); n != 2 {
+		t.Fatalf("post-recovery decision calls = %d, want 2 (recovery must not redo applied work)", n)
 	}
 	records := readDecisionRecords(t, dir, sessionID, "Ada")
 	if len(records) != 3 {
@@ -555,8 +569,8 @@ func TestGracefulShutdownAndResume(t *testing.T) {
 	if len(public) != 1 {
 		t.Fatalf("public events = %d, want 1 (no duplicates across restart)", len(public))
 	}
-	if ada2.CallCount() != 1 {
-		t.Fatalf("post-resume calls = %d, want 1", ada2.CallCount())
+	if n := decisionCalls(ada2); n != 1 {
+		t.Fatalf("post-resume decision calls = %d, want 1", n)
 	}
 }
 
@@ -623,8 +637,11 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 		llm.ScriptedResponse{Content: stopAction()},
 	)
 	bo := llm.NewScripted(llm.Config{},
-		llm.ScriptedResponse{MatchOn: whisper, Content: sayAction("ack privately received")},
+		// Order matters: the private exchanges section keeps the note text
+		// in Bo's prompt forever (design v2 M0), so the ack marker — which
+		// only ever appears AFTER the first cycle — is matched first.
 		llm.ScriptedResponse{MatchOn: "ack privately received", Content: stopAction()},
+		llm.ScriptedResponse{MatchOn: whisper, Content: sayAction("ack privately received")},
 		llm.ScriptedResponse{Content: waitAction(50)},
 	)
 	cy := llm.NewScripted(llm.Config{},
@@ -678,8 +695,10 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 		t.Fatalf("public messages = %d, want 1", messages)
 	}
 
-	// Prompt-context privacy (T8): only the recipient's prompts contain the
-	// whisper text; the observer index never enters any prompt.
+	// Prompt-context privacy (T8, extended for design v2 M0): the private
+	// text appears only in the SENDER's prompt (its own sent copy) and the
+	// RECIPIENT's prompt; a third agent never sees it, and the observer
+	// index never enters any prompt.
 	index := obs.PrivateIndex()
 	if len(index) != 1 || index[0].Text != whisper {
 		t.Fatalf("observer private index = %+v", index)
@@ -692,12 +711,25 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 			case "Bo":
 				// Recipient: whisper content is authorized for Bo.
 				_ = leak
+			case "Ada":
+				// Sender: her OWN sent copy is authorized (design v2 M0).
+				_ = leak
 			default:
 				if leak {
 					t.Fatalf("private content leaked into %s's prompt (T8 violation)", name)
 				}
 			}
 		}
+	}
+	// Ada (sender) saw her own sent text under the private exchanges section.
+	adaSawSent := false
+	for _, call := range ada.Calls() {
+		if strings.Contains(call.User, "You noted to Bo: "+whisper) {
+			adaSawSent = true
+		}
+	}
+	if !adaSawSent {
+		t.Fatal("sender Ada never saw her own sent note text")
 	}
 	// Bo (recipient) did see it in at least one prompt.
 	boSaw := false

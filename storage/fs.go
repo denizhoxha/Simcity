@@ -245,6 +245,77 @@ func (r *FSRecords) WriteRecord(ctx context.Context, category, scope, name strin
 	return os.Rename(tmp, p)
 }
 
+// AppendRecord appends data atomically-enough for single-writer logs:
+// one O_APPEND write after MkdirAll (the world module is the single
+// serialized writer per stream, R3.4/R6.3). Existing bytes are never
+// rewritten: the memory index is append-only (R4.2).
+func (r *FSRecords) AppendRecord(ctx context.Context, category, scope, name string, data []byte) error {
+	p, err := r.recordPath(category, scope, name)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(data)
+	return err
+}
+
+// dataPath resolves <root>/<category>/<scope>/<name> for data-dir-scoped
+// records (design v2 M4 carryover).
+func (s *FSStore) dataPath(category, scope, name string) (string, error) {
+	if err := validPathElem(category, false); err != nil {
+		return "", err
+	}
+	if err := validPathElem(scope, false); err != nil {
+		return "", err
+	}
+	if err := validPathElem(name, false); err != nil {
+		return "", err
+	}
+	return filepath.Join(s.root, category, scope, name), nil
+}
+
+// AppendDataRecord appends data to <root>/<category>/<scope>/<name>
+// (data-dir scope, cross-session agent memory, R5.1).
+func (s *FSStore) AppendDataRecord(category, scope, name string, data []byte) error {
+	p, err := s.dataPath(category, scope, name)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(data)
+	return err
+}
+
+// ReadDataRecord returns the data-dir-scoped record, or ErrNotFound.
+func (s *FSStore) ReadDataRecord(category, scope, name string) ([]byte, error) {
+	p, err := s.dataPath(category, scope, name)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
 // ReadRecord returns the record data, or ErrNotFound.
 func (r *FSRecords) ReadRecord(ctx context.Context, category, scope, name string) ([]byte, error) {
 	p, err := r.recordPath(category, scope, name)

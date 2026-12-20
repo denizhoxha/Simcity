@@ -41,10 +41,34 @@ func PrivateRecipient(s StreamID) (string, bool) {
 	return string(s)[len(privatePrefix):], true
 }
 
+// privateSentPrefix addresses the sender-copy streams (design v2 M0,
+// owner decision 2 — an approved addition to the R3.2 object layout):
+// "private-sent:<sender>" holds a copy of every private message the
+// sender committed, so the sender can see its own sent text later.
+const privateSentPrefix = "private-sent:"
+
+// IsPrivateSent reports whether s addresses a per-sender private-sent
+// stream ("private-sent:<sender>").
+func IsPrivateSent(s StreamID) bool { return strings.HasPrefix(string(s), privateSentPrefix) }
+
+// PrivateSentStream returns the private-sent stream ID for a sender.
+func PrivateSentStream(sender string) StreamID { return StreamID(privateSentPrefix + sender) }
+
+// PrivateSentSender extracts the sender from a private-sent stream ID.
+func PrivateSentSender(s StreamID) (string, bool) {
+	if !IsPrivateSent(s) {
+		return "", false
+	}
+	return string(s)[len(privateSentPrefix):], true
+}
+
 // Slug is the filesystem-safe stream path component (R3.2 layout).
 func (s StreamID) Slug() string {
 	if r, ok := PrivateRecipient(s); ok {
 		return "private/" + sanitizePathComponent(r)
+	}
+	if r, ok := PrivateSentSender(s); ok {
+		return "private-sent/" + sanitizePathComponent(r)
 	}
 	return string(s)
 }
@@ -64,6 +88,11 @@ const (
 	EventPrivateNoteStub    EventType = "private_note_stub"    // public stub (R5.2)
 	EventPrivateWhisper     EventType = "private_whisper"      // whisper action, private stream only
 	EventPrivateWhisperStub EventType = "private_whisper_stub" // public stub (R5.2)
+	// Sender copies (design v2 M0, owner decision 2): live ONLY under
+	// events/private-sent/<sender>/, readable by the sender and the
+	// observer; never in the public transcript or any other agent's reads.
+	EventPrivateNoteSent    EventType = "private_note_sent"    // note action, sender copy
+	EventPrivateWhisperSent EventType = "private_whisper_sent" // whisper action, sender copy
 	EventStateChange        EventType = "state_change"         // world-state mutation (R3.11)
 	EventIntervention       EventType = "intervention"         // external injection (R4.5)
 	EventLifecycle          EventType = "lifecycle"            // session/agent lifecycle (R2.8/R2.9)
@@ -74,19 +103,20 @@ func KnownEventType(t EventType) bool {
 	switch t {
 	case EventMessage, EventPrivateNote, EventPrivateNoteStub,
 		EventPrivateWhisper, EventPrivateWhisperStub,
+		EventPrivateNoteSent, EventPrivateWhisperSent,
 		EventStateChange, EventIntervention, EventLifecycle:
 		return true
 	}
 	return false
 }
 
-// KnownStream reports whether s is one of the four stream families.
+// KnownStream reports whether s is one of the stream families.
 func KnownStream(s StreamID) bool {
 	switch s {
 	case StreamPublic, StreamState, StreamInterventions:
 		return true
 	default:
-		return IsPrivate(s)
+		return IsPrivate(s) || IsPrivateSent(s)
 	}
 }
 
