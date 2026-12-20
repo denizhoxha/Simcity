@@ -96,6 +96,9 @@ type promptSections struct {
 	// StatsOut, when set (live cycle), receives retrieval/overflow stats
 	// used by the M2 consolidation trigger.
 	StatsOut *PromptStats
+	// BreakdownOut, when set, receives the budget breakdown of THIS
+	// assembly (gap 1). Same code path as the live cycle.
+	BreakdownOut *PromptBudgetBreakdown
 }
 
 // PromptStats reports what the budgeted assembly did, for the M2
@@ -104,6 +107,38 @@ type PromptStats struct {
 	OverflowTokens      int // authorized history tokens M1 could not fit
 	RetrievalCandidates int
 	RetrievalSelected   int
+}
+
+// SectionBudget reports where one prompt section's allocated tokens
+// went. Demand is the estimated tokens of all candidate lines; allocated
+// is what the section got after share redistribution; full/excerpt are
+// what the rendered full-text lines and excerpt lines consumed; left over
+// is the allocation neither used. Gap 1 (issue-gaps): the probe reports
+// these per section so it is visible WHY the prompt stops below its total
+// while messages are missing.
+type SectionBudget struct {
+	Demand    int `json:"demand"`
+	Allocated int `json:"allocated"`
+	FullText  int `json:"full_text_used"`
+	Excerpt   int `json:"excerpt_used"`
+	LeftOver  int `json:"left_over"`
+}
+
+// PromptBudgetBreakdown is the full picture of one prompt assembly:
+// where the total went (system prompt, fixed sections, new events,
+// remainder) and what each selection section did with its allocation.
+// Filled by assembleUserPrompt itself — the live cycle's exact code path —
+// never re-computed alongside it.
+type PromptBudgetBreakdown struct {
+	TotalTokens   int           `json:"total_tokens"`
+	SystemPrompt  int           `json:"system_prompt_tokens"`
+	FixedSections int           `json:"fixed_sections_tokens"`
+	NewEvents     int           `json:"new_events_tokens"`
+	Remainder     int           `json:"remainder_tokens"`
+	Private       SectionBudget `json:"private"`
+	Public        SectionBudget `json:"public"`
+	Notes         SectionBudget `json:"notes"`
+	Carryover     SectionBudget `json:"carryover"`
 }
 
 // promptBudget resolves the effective budget config: an explicit override
@@ -226,6 +261,33 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	}
 
 	privateBudget, publicBudget, notesBudget := allocateBudgetShares(pb, remainder, demandOfCandidates(privCands), demandOfCandidates(pubCands), demandNotes)
+	publicDemand := demandOfCandidates(pubCands)
+	privateDemand := demandOfCandidates(privCands)
+
+	// --- carryover: fetched up front so the breakdown can report its
+	//     demand even when the section renders nothing (gap 1) ---------------
+	carryOn := a.hub.CarryoverEnabled()
+	var carryEntries []types.CarryoverEntry
+	if carryOn {
+		carryEntries, _ = a.hub.ListCarryover(ctx, a.id) // an unreadable file renders nothing
+	}
+	carryBudget := 0
+	carryDemand := 0
+	if carryOn {
+		carryBudget = int(pb.CarryoverShare * float64(remainder))
+		capTokens := pb.CarryoverCap
+		if capTokens <= 0 {
+			capTokens = DefaultCarryoverCapTokens
+		}
+		if carryBudget > capTokens {
+			carryBudget = capTokens
+		}
+		for _, e := range carryEntries {
+			line := labelLine(types.OriginInferred, fmt.Sprintf("- [%s] %s (carryover %s)", e.Kind, e.Summary, e.MemoryID))
+			carryDemand += EstimateTokens(line)
+		}
+	}
+	carryUsed := 0
 
 	// --- public conversation (budget-driven; M1 selection on overflow;
 	//     marked excerpts of the best non-fitting candidates with what is
@@ -244,21 +306,14 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 			pubTokens += EstimateTokens(c.Line)
 		}
 	}
-	pubExcerpts := renderExcerpts(&b, rankedPublic, pubKeep, pubTokens, publicBudget)
+	pubExcerpts, pubExcerptToks := renderExcerpts(&b, rankedPublic, pubKeep, pubTokens, publicBudget)
 	renderedPublic += pubExcerpts
-	if renderedPublic == 0 {
-		b.WriteString("(nothing yet — the session may be opening; you may initiate)\n")
-	}
 	if renderedPublic == 0 {
 		b.WriteString("(nothing yet — the session may be opening; you may initiate)\n")
 	}
 	b.WriteByte('\n')
 	if s.StatsOut != nil {
-		total := 0
-		for _, c := range pubCands {
-			total += EstimateTokens(c.Line)
-		}
-		s.StatsOut.OverflowTokens += total - pubTokens
+		s.StatsOut.OverflowTokens += publicDemand - pubTokens
 		s.StatsOut.RetrievalCandidates += len(pubCands)
 		s.StatsOut.RetrievalSelected += renderedPublic
 	}
@@ -267,28 +322,20 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	//     sent private messages. Only this agent's streams are read (R2.7);
 	//     a session created before the sender-copy stream existed simply has
 	//     no sent entries — not an error. ------------------------------------
-	a.renderPrivateExchanges(&b, s, pb, trigSet, privCands, privateBudget)
+	privFullToks, privExcerptToks := a.renderPrivateExchanges(&b, s, pb, trigSet, privCands, privateBudget)
 
 	// --- consolidated notes (design v2 M2): the agent's OWN memory index,
 	//     rendered with the inferred label within its budget share. Only
 	//     the owning agent reads its index (R2.7). ---------------------------
-	a.renderNotes(&b, noteEntries, notesBudget)
+	notesUsed := a.renderNotes(&b, noteEntries, notesBudget)
 
 	// --- carryover memory (design v2 M4, opt-in): the agent's OWN
 	//     cross-session entries, rendered with the inferred label within
 	//     its budget share AND the configured carryover_cap (issue #8).
 	//     Rendered only when the session opted in and there is something
 	//     to carry; only the owning agent reads its file (R2.7, R5.1).
-	if a.hub.CarryoverEnabled() {
-		cb := int(pb.CarryoverShare * float64(remainder))
-		capTokens := pb.CarryoverCap
-		if capTokens <= 0 {
-			capTokens = DefaultCarryoverCapTokens
-		}
-		if cb > capTokens {
-			cb = capTokens
-		}
-		a.renderCarryover(&b, ctx, cb)
+	if carryOn {
+		carryUsed = a.renderCarryover(&b, carryEntries, carryBudget)
 	}
 
 	// --- new events section --------------------------------------------------
@@ -302,6 +349,28 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 			b.WriteString(labelLine(types.OriginWitnessed, e.line) + "\n")
 		}
 	}
+
+	// --- budget breakdown (gap 1): the exact numbers of THIS assembly, so
+	//     the probe reports where the budget went instead of an estimate.
+	if s.BreakdownOut != nil {
+		leftover := func(alloc, full, excerpt int) int {
+			if l := alloc - full - excerpt; l > 0 {
+				return l
+			}
+			return 0
+		}
+		*s.BreakdownOut = PromptBudgetBreakdown{
+			TotalTokens:   pb.TotalTokens,
+			SystemPrompt:  s.SysTokens,
+			FixedSections: EstimateTokens(head.String()),
+			NewEvents:     newTokens,
+			Remainder:     remainder,
+			Private:       SectionBudget{Demand: privateDemand, Allocated: privateBudget, FullText: privFullToks, Excerpt: privExcerptToks, LeftOver: leftover(privateBudget, privFullToks, privExcerptToks)},
+			Public:        SectionBudget{Demand: publicDemand, Allocated: publicBudget, FullText: pubTokens, Excerpt: pubExcerptToks, LeftOver: leftover(publicBudget, pubTokens, pubExcerptToks)},
+			Notes:         SectionBudget{Demand: demandNotes, Allocated: notesBudget, FullText: notesUsed, LeftOver: leftover(notesBudget, notesUsed, 0)},
+			Carryover:     SectionBudget{Demand: carryDemand, Allocated: carryBudget, FullText: carryUsed, LeftOver: leftover(carryBudget, carryUsed, 0)},
+		}
+	}
 	return b.String()
 }
 
@@ -312,16 +381,15 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 const DefaultCarryoverCapTokens = 500
 
 // renderCarryover renders the agent's own cross-session carryover memory.
-// Nothing is rendered when the feature is off or the file is empty; the
-// section is bounded by min(share, configured cap). Entries render NEWEST
-// FIRST (issue #8) so the most recent session survives the cap; the
-// newest entry is never skipped — it is truncated to the remaining
-// budget at a word boundary. Entries left out are counted in the metrics
-// and noted in the section.
-func (a *Agent) renderCarryover(b *strings.Builder, ctx context.Context, budget int) {
-	entries, err := a.hub.ListCarryover(ctx, a.id)
-	if err != nil || len(entries) == 0 {
-		return
+// Nothing is rendered when there are no entries; the section is bounded
+// by min(share, configured cap). Entries render NEWEST FIRST (issue #8)
+// so the most recent session survives the cap; the newest entry is never
+// skipped — it is truncated to the remaining budget at a word boundary.
+// Entries left out are counted in the metrics and noted in the section.
+// Returns the tokens the rendered lines consumed (gap 1: breakdown).
+func (a *Agent) renderCarryover(b *strings.Builder, entries []types.CarryoverEntry, budget int) int {
+	if len(entries) == 0 {
+		return 0
 	}
 	b.WriteString("## Carryover from previous sessions (may be wrong)\n")
 	used := 0
@@ -365,6 +433,7 @@ func (a *Agent) renderCarryover(b *strings.Builder, ctx context.Context, budget 
 		}
 	}
 	b.WriteByte('\n')
+	return used
 }
 
 // cutSummaryToRunes cuts s to at most n runes at a word boundary and
@@ -408,12 +477,12 @@ func (a *Agent) currentNoteEntries(ctx context.Context) []types.MemoryEntry {
 // notes budget share. Superseded entries are hidden but never deleted
 // (supersede-with-reference); the caller passes the current (non-
 // superseded) entries so the demand estimate and the render agree.
-func (a *Agent) renderNotes(b *strings.Builder, entries []types.MemoryEntry, budget int) {
+func (a *Agent) renderNotes(b *strings.Builder, entries []types.MemoryEntry, budget int) int {
 	b.WriteString("## Your own notes (may be wrong)\n")
 	if len(entries) == 0 {
 		b.WriteString("(no notes yet)\n")
 		b.WriteByte('\n')
-		return
+		return 0
 	}
 	used := 0
 	rendered := 0
@@ -436,6 +505,7 @@ func (a *Agent) renderNotes(b *strings.Builder, entries []types.MemoryEntry, bud
 		fmt.Fprintf(b, "(%d older notes are outside the current budget share)\n", omitted)
 	}
 	b.WriteByte('\n')
+	return used
 }
 
 func eventSet(evs []types.Event) map[string]bool {
@@ -454,7 +524,7 @@ func stateKeys(snap map[string]world.StateView) []string {
 	return keys
 }
 
-func (a *Agent) renderPrivateExchanges(b *strings.Builder, s promptSections, pb types.PromptBudgetConfig, trigSet map[string]struct{}, cands []retrievalCandidate, budget int) {
+func (a *Agent) renderPrivateExchanges(b *strings.Builder, s promptSections, pb types.PromptBudgetConfig, trigSet map[string]struct{}, cands []retrievalCandidate, budget int) (fullToks, excerptToks int) {
 	b.WriteString("## Your private exchanges\n")
 	selected, ranked, _ := selectDetailed(a.id, pb, cands, trigSet, budget)
 	keep := eventSet(selected)
@@ -473,7 +543,7 @@ func (a *Agent) renderPrivateExchanges(b *strings.Builder, s promptSections, pb 
 	// NOT reduce the overflow stat: the full text is still not fitted,
 	// which is what the consolidation trigger measures.
 	fullTokens := privTokens
-	privExcerpts := renderExcerpts(b, ranked, keep, privTokens, budget)
+	privExcerpts, privExcerptToks := renderExcerpts(b, ranked, keep, privTokens, budget)
 	if s.StatsOut != nil {
 		total := 0
 		for _, c := range cands {
@@ -494,6 +564,7 @@ func (a *Agent) renderPrivateExchanges(b *strings.Builder, s promptSections, pb 
 		b.WriteString("These exchanges are private to you. Never quote their text verbatim in the public conversation.\n")
 	}
 	b.WriteByte('\n')
+	return fullTokens, privExcerptToks
 }
 
 // allocateBudgetShares splits the remainder among the three selection
@@ -554,9 +625,11 @@ const excerptMarker = "[excerpt, full text omitted]"
 // that did NOT fit as full text, within the section's remaining budget
 // (issue #2). Excerpts are capped at ExcerptChars, cut at a word
 // boundary, labelled witnessed like full-text lines. Full-text lines are
-// never replaced. Returns the number of excerpts rendered.
-func renderExcerpts(b *strings.Builder, ranked []retrievalCandidate, keep map[string]bool, used, budget int) int {
+// never replaced. Returns the number of excerpts rendered and the tokens
+// those excerpt lines consumed.
+func renderExcerpts(b *strings.Builder, ranked []retrievalCandidate, keep map[string]bool, used, budget int) (int, int) {
 	n := 0
+	startUsed := used
 	for _, c := range ranked {
 		if keep[c.Event.EventID] {
 			continue
@@ -574,7 +647,7 @@ func renderExcerpts(b *strings.Builder, ranked []retrievalCandidate, keep map[st
 		used += toks
 		n++
 	}
-	return n
+	return n, used - startUsed
 }
 
 // excerptLine renders the marked-excerpt line for one event: the same

@@ -544,3 +544,62 @@ func TestRecallProbeAddressedByNameFirstOrLast(t *testing.T) {
 		t.Fatalf("received total = %+v, want 2", report.Received)
 	}
 }
+
+// Gap 1: the probe reports WHERE the budget went, from the live cycle's
+// own assembly code path (assembleUserPrompt), not a re-computation:
+// fixed sections, new events and the four selection sections with
+// demand / allocated / used / left over, and the numbers agree with each
+// other.
+func TestProbeBudgetBreakdown(t *testing.T) {
+	dir, sessionID := probeFixture(t)
+	ctx := context.Background()
+	report, err := agents.RunProbe(ctx, agents.ProbeOptions{
+		DataDir: dir, SessionID: sessionID, Personas: personas("Ada", "Bo"),
+		Agent: "Ada",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bd := report.BudgetBreakdown
+	if bd == nil {
+		t.Fatal("budget_breakdown missing from the report")
+	}
+	if bd.TotalTokens != report.Budget.TotalTokens || bd.TotalTokens <= 0 {
+		t.Fatalf("total = %d, want the effective budget %d", bd.TotalTokens, report.Budget.TotalTokens)
+	}
+	if bd.SystemPrompt <= 0 || bd.FixedSections <= 0 || bd.Remainder < 0 {
+		t.Fatalf("inconsistent head: %+v", bd)
+	}
+	// Every section: allocated >= full + excerpt, left over is what neither used.
+	for name, sb := range map[string]agents.SectionBudget{
+		"private": bd.Private, "public": bd.Public, "notes": bd.Notes, "carryover": bd.Carryover,
+	} {
+		if sb.Allocated < sb.FullText+sb.Excerpt {
+			t.Fatalf("%s: allocated %d < used %d+%d", name, sb.Allocated, sb.FullText, sb.Excerpt)
+		}
+		if sb.LeftOver != sb.Allocated-sb.FullText-sb.Excerpt {
+			t.Fatalf("%s: left over %d != allocated %d - used %d+%d", name, sb.LeftOver, sb.Allocated, sb.FullText, sb.Excerpt)
+		}
+		if sb.Demand < 0 {
+			t.Fatalf("%s: negative demand %d", name, sb.Demand)
+		}
+	}
+	// The fixture's private traffic is tiny: everything fits, so nothing
+	// is missing and the private section used what it was allocated.
+	if report.Received.Missing != nil || report.Sent.Missing != nil {
+		t.Fatalf("fixture under budget must miss nothing: %+v %+v", report.Received, report.Sent)
+	}
+	if bd.Private.FullText <= 0 {
+		t.Fatalf("private section rendered nothing: %+v", bd.Private)
+	}
+	// The report marshals with the documented keys (the artifact contract).
+	data, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"budget_breakdown", "system_prompt_tokens", "fixed_sections_tokens", "new_events_tokens", "remainder_tokens", "demand", "allocated", "full_text_used", "excerpt_used", "left_over"} {
+		if !strings.Contains(string(data), "\""+key+"\"") {
+			t.Fatalf("report JSON lacks %q", key)
+		}
+	}
+}

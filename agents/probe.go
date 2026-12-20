@@ -101,6 +101,11 @@ type ProbeReport struct {
 	// (session config, optionally with the observer's total override —
 	// issue #2): the shares and weights are the session's own.
 	Budget types.PromptBudgetConfig `json:"budget"`
+	// BudgetBreakdown is where the budget actually went in the measured
+	// assembly (gap 1): fixed sections, new events and the four selection
+	// sections with demand / allocated / used / left over. Filled by
+	// assembleUserPrompt itself, never re-computed. nil in legacy mode.
+	BudgetBreakdown *PromptBudgetBreakdown `json:"budget_breakdown,omitempty"`
 }
 
 // RunProbe runs the recall probe against an existing session and writes
@@ -192,6 +197,7 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 	}
 	var prompt string
 	mode := "current"
+	var breakdown *PromptBudgetBreakdown
 	if opts.Legacy {
 		mode = "legacy"
 		prompt = a.legacyProbePrompt(digest)
@@ -205,12 +211,14 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 			}
 		}
 		sysTokens := EstimateTokens(a.systemPrompt())
+		breakdown = &PromptBudgetBreakdown{}
 		prompt = a.assembleUserPrompt(ctx, promptSections{
 			Digest: digest, Recv: recv, Sent: sent,
-			NoEvents:  "(none — probe snapshot: cursors at the end of the stream)",
-			Budget:    &effBudget,
-			Triggers:  triggers,
-			SysTokens: sysTokens,
+			NoEvents:     "(none — probe snapshot: cursors at the end of the stream)",
+			Budget:       &effBudget,
+			Triggers:     triggers,
+			SysTokens:    sysTokens,
+			BreakdownOut: breakdown,
 		})
 	}
 
@@ -225,7 +233,7 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 		GeneratedAt:  time.Now().UTC(),
 		Budget:       effBudget,
 	}
-	// Public messages addressed to the agent by name.
+	report.BudgetBreakdown = breakdown // Public messages addressed to the agent by name.
 	var addressed []types.Event
 	for _, ev := range digest {
 		if ev.EventType != types.EventMessage {
