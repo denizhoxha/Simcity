@@ -92,3 +92,29 @@ func (h *Hub) BudgetUsage() (calls, tokens int, cost float64) {
 	defer h.mu.Unlock()
 	return h.budgetCalls, h.budgetTokens, h.budgetCost
 }
+
+// RecordConsolidationUsage accounts one bounded-consolidation LLM call
+// (design v2 M2): tokens and cost count against the session budget
+// (R5.6) and are reported separately from decision calls.
+func (h *Hub) RecordConsolidationUsage(tokensIn, tokensOut int, costUSD float64, latency time.Duration) {
+	h.mu.Lock()
+	h.budgetTokens += tokensIn + tokensOut
+	h.budgetCost += costUSD
+	h.mu.Unlock()
+	h.metrics.recordConsolidation(tokensIn, tokensOut, costUSD, latency)
+}
+
+// RecordRetrieval counts retrieval candidates and selections (design v2
+// section 6; additive metrics).
+func (h *Hub) RecordRetrieval(candidates, selected int) {
+	h.metrics.recordRetrieval(candidates, selected)
+}
+
+// RecordPrivateTextLeak counts one public message reproducing text from
+// a private event the speaker received (descriptive only, design v2
+// section 6).
+func (h *Hub) RecordPrivateTextLeak() { h.metrics.recordPrivateTextLeak() }
+
+// RecordCarryoverAppended counts carryover entries appended at session
+// end (design v2 M4).
+func (h *Hub) RecordCarryoverAppended(n int) { h.metrics.recordCarryoverAppended(n) }

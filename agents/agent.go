@@ -118,7 +118,24 @@ func (a *Agent) cycle(ctx context.Context) error {
 	//     it lives inside the repair loop below so repair attempts count too.
 
 	// --- decide: prompt + bounded repair on invalid output (R4.4) ----------
-	sysBase, user := a.buildPrompt(ctx, res)
+	// Bounded consolidation (design v2 M2): budget-triggered INSIDE the
+	// agent's own cycle, before the decision call; at most one call per
+	// cycle. Trigger fires only when history M1 could not fit exceeds the
+	// configured threshold.
+	stats := &PromptStats{}
+	sysBase, user := a.buildPrompt(ctx, res, stats)
+	if stats.RetrievalCandidates > 0 {
+		h.RecordRetrieval(stats.RetrievalCandidates, stats.RetrievalSelected)
+	}
+	if stats.OverflowTokens > a.promptBudget(nil).ConsolidateAbove {
+		if consolidated, cerr := a.consolidateOverflow(ctx); cerr != nil {
+			return a.handleCycleError(ctx, cerr)
+		} else if consolidated {
+			// Rebuild the prompt so the decision sees the fresh note.
+			stats = &PromptStats{}
+			sysBase, user = a.buildPrompt(ctx, res, stats)
+		}
+	}
 	var (
 		action    types.Action
 		valErrors []string

@@ -43,8 +43,15 @@ func main() {
 		maxWallClock   = flag.Float64("max-wall-clock", 0, "session budget: max wall-clock seconds (0 = unlimited)")
 		conflictPolicy = flag.String("conflict-policy", "lww", "world-state conflict policy: lww | reject (R3.11)")
 		privateCh      = flag.Bool("private", true, "enable the private note channel (M3)")
+		carryoverCh    = flag.Bool("carryover", false, "opt into cross-session carryover memory (M4, design v2)")
 		skipLLMCheck   = flag.Bool("skip-llm-check", false, "skip the LLM endpoint reachability diagnostic (R6.4)")
 		maxRepair      = flag.Int("max-repair", 3, "bounded repair attempts on invalid LLM output (R4.4)")
+		probeSession   = flag.String("probe", "", "offline recall probe: run against an existing session id and exit (design v2 section 6)")
+		probeAgent     = flag.String("probe-agent", "", "probe: agent to measure (required with -probe)")
+		probePosition  = flag.Int64("probe-position", 0, "probe: public stream position; 0 = end of session")
+		probeLegacy    = flag.Bool("probe-legacy", false, "probe: score the pre-STEP-1 prompt builder baseline")
+		probeTotal     = flag.Int("probe-total-tokens", 0, "probe: override the prompt budget total (0 = session config); observer experiment for M1 selection")
+		probeLLM       = flag.Bool("probe-llm", false, "probe: also score with the LLM endpoint (-llm-url)")
 	)
 	flag.Parse()
 
@@ -68,6 +75,44 @@ func main() {
 		personas = filtered
 	}
 
+	// Offline recall probe (design v2 section 6): observer-side, not part
+	// of a session; exits after writing the artifact.
+	if *probeSession != "" {
+		if *probeAgent == "" {
+			log.Fatalf("corridor: -probe requires -probe-agent")
+		}
+		opts := agents.ProbeOptions{
+			DataDir:     *dataDir,
+			SessionID:   *probeSession,
+			Personas:    personas,
+			Agent:       *probeAgent,
+			PositionSeq: *probePosition,
+			Legacy:      *probeLegacy,
+		}
+		if *probeTotal > 0 {
+			ovr := agents.DefaultPromptBudget()
+			ovr.TotalTokens = *probeTotal
+			opts.BudgetOverride = &ovr
+		}
+		if *probeLLM {
+			opts.LLM = llm.NewOpenAI(llm.Config{
+				BaseURL:     *llmURL,
+				Model:       *llmModel,
+				APIKeyEnv:   *llmKeyEnv,
+				Temperature: 0,
+				Timeout:     120 * time.Second,
+				MaxRetries:  2,
+			})
+		}
+		rep, err := agents.RunProbe(ctx, opts)
+		if err != nil {
+			log.Fatalf("corridor: probe: %v", err)
+		}
+		data, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(data))
+		return
+	}
+
 	cfg := agents.RunnerConfig{
 		DataDir:        *dataDir,
 		SessionID:      *sessionID,
@@ -75,6 +120,7 @@ func main() {
 		Personas:       personas,
 		ConflictPolicy: *conflictPolicy,
 		PrivateChannel: *privateCh,
+		Carryover:      *carryoverCh,
 		Budgets: types.Budgets{
 			MaxLLMCalls:     *maxLLMCalls,
 			MaxTokens:       *maxTokens,

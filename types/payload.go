@@ -34,6 +34,20 @@ type NoteStubPayload struct {
 	Stub        string `json:"stub"` // e.g. "passes a private note to Bo"
 }
 
+// PrivateSentPayload is the payload of a sender-copy event
+// (private_note_sent / private_whisper_sent, design v2 M0): the sender's
+// own copy of a private message, carrying the recipient, the text,
+// causation, and the original private event's ID. It lives only under
+// events/private-sent/<sender>/ and is read only by the sender and the
+// observer (R2.7).
+type PrivateSentPayload struct {
+	To            string    `json:"to"`
+	Text          string    `json:"text"`
+	SourceEventID string    `json:"source_event_id"`
+	SourceSeq     int64     `json:"source_seq"`
+	Causation     Causation `json:"causation,omitempty"`
+}
+
 // StateChangePayload is the payload of a "state_change" event (R3.9,
 // R3.11). Conflict records the per-key conflict outcome when the
 // last-writer-wins policy applies (R3.11: conflict recorded as an event).
@@ -80,6 +94,12 @@ func DecodePrivateNote(p json.RawMessage) (PrivateNotePayload, error) {
 
 func DecodeNoteStub(p json.RawMessage) (NoteStubPayload, error) {
 	var v NoteStubPayload
+	err := json.Unmarshal(p, &v)
+	return v, err
+}
+
+func DecodePrivateSent(p json.RawMessage) (PrivateSentPayload, error) {
+	var v PrivateSentPayload
 	err := json.Unmarshal(p, &v)
 	return v, err
 }

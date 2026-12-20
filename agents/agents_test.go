@@ -623,8 +623,11 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 		llm.ScriptedResponse{Content: stopAction()},
 	)
 	bo := llm.NewScripted(llm.Config{},
-		llm.ScriptedResponse{MatchOn: whisper, Content: sayAction("ack privately received")},
+		// Order matters: the private exchanges section keeps the note text
+		// in Bo's prompt forever (design v2 M0), so the ack marker — which
+		// only ever appears AFTER the first cycle — is matched first.
 		llm.ScriptedResponse{MatchOn: "ack privately received", Content: stopAction()},
+		llm.ScriptedResponse{MatchOn: whisper, Content: sayAction("ack privately received")},
 		llm.ScriptedResponse{Content: waitAction(50)},
 	)
 	cy := llm.NewScripted(llm.Config{},
@@ -678,8 +681,10 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 		t.Fatalf("public messages = %d, want 1", messages)
 	}
 
-	// Prompt-context privacy (T8): only the recipient's prompts contain the
-	// whisper text; the observer index never enters any prompt.
+	// Prompt-context privacy (T8, extended for design v2 M0): the private
+	// text appears only in the SENDER's prompt (its own sent copy) and the
+	// RECIPIENT's prompt; a third agent never sees it, and the observer
+	// index never enters any prompt.
 	index := obs.PrivateIndex()
 	if len(index) != 1 || index[0].Text != whisper {
 		t.Fatalf("observer private index = %+v", index)
@@ -692,12 +697,25 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 			case "Bo":
 				// Recipient: whisper content is authorized for Bo.
 				_ = leak
+			case "Ada":
+				// Sender: her OWN sent copy is authorized (design v2 M0).
+				_ = leak
 			default:
 				if leak {
 					t.Fatalf("private content leaked into %s's prompt (T8 violation)", name)
 				}
 			}
 		}
+	}
+	// Ada (sender) saw her own sent text under the private exchanges section.
+	adaSawSent := false
+	for _, call := range ada.Calls() {
+		if strings.Contains(call.User, "You noted to Bo: "+whisper) {
+			adaSawSent = true
+		}
+	}
+	if !adaSawSent {
+		t.Fatal("sender Ada never saw her own sent note text")
 	}
 	// Bo (recipient) did see it in at least one prompt.
 	boSaw := false

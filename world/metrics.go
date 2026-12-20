@@ -30,6 +30,20 @@ type Metrics struct {
 	applyDuplicates   int
 	actionsByType     map[string]int // action name -> applied count (M5: additive visibility)
 	notesByRecipient  map[string]int // recipient name -> private note+whisper count (M5)
+
+	// Bounded consolidation accounting (design v2 M2, R5.6): reported
+	// SEPARATELY from decision calls.
+	memoryEntries       int
+	memorySupersessions int
+	consolidationCalls  int
+	consolidationTokens int
+	consolidationLatMs  []float64
+
+	// Additive design-v2 counters (section 6).
+	retrievalCandidates      int
+	retrievalSelected        int
+	privateTextLeaks         int
+	carryoverEntriesAppended int
 }
 
 // MetricsSnapshot is a point-in-time metrics report (R5.6).
@@ -58,6 +72,19 @@ type MetricsSnapshot struct {
 	// NotesSentByRecipient counts private note+whisper messages per
 	// recipient. Additive to the R5.6 schema (M5).
 	NotesSentByRecipient map[string]int `json:"notes_sent_by_recipient"`
+	// Memory keys (design v2 section 6): additive to the R5.6 schema.
+	// Consolidation is reported SEPARATELY from decision calls (llm_calls
+	// counts decision calls only).
+	MemoryEntriesTotal       int     `json:"memory_entries_total"`
+	MemoryConsolidations     int     `json:"memory_consolidations"`
+	MemorySupersessions      int     `json:"memory_supersessions"`
+	ConsolidationTokens      int     `json:"consolidation_tokens"`
+	ConsolidationLatP50Ms    float64 `json:"consolidation_latency_p50_ms"`
+	ConsolidationLatP95Ms    float64 `json:"consolidation_latency_p95_ms"`
+	CarryoverEntriesAppended int     `json:"carryover_entries_appended"`
+	RetrievalCandidates      int     `json:"retrieval_candidates"`
+	RetrievalSelected        int     `json:"retrieval_selected"`
+	PrivateTextLeaks         int     `json:"private_text_leaks"`
 }
 
 func (m *Metrics) recordCommit() {
@@ -121,6 +148,47 @@ func (m *Metrics) recordApplyDuplicate() {
 	m.mu.Unlock()
 }
 
+// recordMemoryEntry counts one appended memory entry; superseded notes
+// whether it supersedes an earlier one (design v2 section 6).
+func (m *Metrics) recordMemoryEntry(superseded bool) {
+	m.mu.Lock()
+	m.memoryEntries++
+	if superseded {
+		m.memorySupersessions++
+	}
+	m.mu.Unlock()
+}
+
+// RecordConsolidationUsage accounts one consolidation LLM call: tokens,
+// estimated cost and latency, against the session budget (R5.6) and in
+// metrics SEPARATELY from decision calls.
+func (m *Metrics) recordConsolidation(in, out int, cost float64, latency time.Duration) {
+	m.mu.Lock()
+	m.consolidationCalls++
+	m.consolidationTokens += in + out
+	m.consolidationLatMs = append(m.consolidationLatMs, float64(latency.Nanoseconds())/1e6)
+	m.mu.Unlock()
+}
+
+func (m *Metrics) recordRetrieval(candidates, selected int) {
+	m.mu.Lock()
+	m.retrievalCandidates += candidates
+	m.retrievalSelected += selected
+	m.mu.Unlock()
+}
+
+func (m *Metrics) recordPrivateTextLeak() {
+	m.mu.Lock()
+	m.privateTextLeaks++
+	m.mu.Unlock()
+}
+
+func (m *Metrics) recordCarryoverAppended(n int) {
+	m.mu.Lock()
+	m.carryoverEntriesAppended += n
+	m.mu.Unlock()
+}
+
 // recordAction counts one successfully applied action (M5: private-channel
 // visibility in metrics without manual decision counting). recipient is
 // only set for the private actions (note/whisper); it is empty otherwise.
@@ -181,6 +249,7 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 	wake := sortedCopy(m.wakeLatMs)
 	dec := sortedCopy(m.decisionLatMs)
 	apply := sortedCopy(m.applyLatMs)
+	cons := sortedCopy(m.consolidationLatMs)
 	actions := make(map[string]int, len(m.actionsByType))
 	for k, v := range m.actionsByType {
 		actions[k] = v
@@ -190,25 +259,35 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		recips[k] = v
 	}
 	return MetricsSnapshot{
-		Commits:              m.commits,
-		LLMCalls:             m.llmCalls,
-		TokensIn:             m.tokensIn,
-		TokensOut:            m.tokensOut,
-		CostUSD:              m.costUSD,
-		ValidationRetries:    m.validationRetries,
-		ProcessErrors:        m.processErrors,
-		RecoveryAttempts:     m.recoveryAttempts,
-		ApplyDuplicates:      m.applyDuplicates,
-		WakeLatencyP50Ms:     percentile(wake, 50),
-		WakeLatencyP95Ms:     percentile(wake, 95),
-		WakeLatencyAvgMs:     avg(m.wakeLatMs),
-		DecisionLatencyP50Ms: percentile(dec, 50),
-		DecisionLatencyP95Ms: percentile(dec, 95),
-		DecisionLatencyAvgMs: avg(m.decisionLatMs),
-		ApplyLatencyP50Ms:    percentile(apply, 50),
-		ApplyLatencyP95Ms:    percentile(apply, 95),
-		ApplyLatencyAvgMs:    avg(m.applyLatMs),
-		ActionsByType:        actions,
-		NotesSentByRecipient: recips,
+		Commits:                  m.commits,
+		LLMCalls:                 m.llmCalls,
+		TokensIn:                 m.tokensIn,
+		TokensOut:                m.tokensOut,
+		CostUSD:                  m.costUSD,
+		ValidationRetries:        m.validationRetries,
+		ProcessErrors:            m.processErrors,
+		RecoveryAttempts:         m.recoveryAttempts,
+		ApplyDuplicates:          m.applyDuplicates,
+		WakeLatencyP50Ms:         percentile(wake, 50),
+		WakeLatencyP95Ms:         percentile(wake, 95),
+		WakeLatencyAvgMs:         avg(m.wakeLatMs),
+		DecisionLatencyP50Ms:     percentile(dec, 50),
+		DecisionLatencyP95Ms:     percentile(dec, 95),
+		DecisionLatencyAvgMs:     avg(m.decisionLatMs),
+		ApplyLatencyP50Ms:        percentile(apply, 50),
+		ApplyLatencyP95Ms:        percentile(apply, 95),
+		ApplyLatencyAvgMs:        avg(m.applyLatMs),
+		ActionsByType:            actions,
+		NotesSentByRecipient:     recips,
+		MemoryEntriesTotal:       m.memoryEntries,
+		MemoryConsolidations:     m.consolidationCalls,
+		MemorySupersessions:      m.memorySupersessions,
+		ConsolidationTokens:      m.consolidationTokens,
+		ConsolidationLatP50Ms:    percentile(cons, 50),
+		ConsolidationLatP95Ms:    percentile(cons, 95),
+		CarryoverEntriesAppended: m.carryoverEntriesAppended,
+		RetrievalCandidates:      m.retrievalCandidates,
+		RetrievalSelected:        m.retrievalSelected,
+		PrivateTextLeaks:         m.privateTextLeaks,
 	}
 }

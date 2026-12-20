@@ -14,12 +14,21 @@ import (
 // Prompt assembly (R2.7): only explicitly authorized context is selected
 // here — the agent's own dossier, the observable world state, the public
 // transcript digest, and events from streams the agent is authorized to
-// read (public, state, interventions, and its OWN private stream). Other
-// agents' private events and the observer-only private index are never
-// included (T8).
+// read (public, state, interventions, and its OWN private and private-sent
+// streams). Other agents' private events and the observer-only private
+// index are never included (T8).
+//
+// Budget shares (design v2 section 5, owner decision 7): persona, rules,
+// world state and "new events since your last cycle" are never truncated
+// (the new-events section falls back to M1 selection only if it alone
+// exceeds the window). The remainder is split into fixed shares for
+// private exchanges, the public conversation, consolidated notes and
+// carryover; when a section's candidates exceed its share, M1 selection
+// decides what fits — deterministically, by score.
 
-func (a *Agent) buildPrompt(ctx context.Context, res *world.ReadResult) (string, string) {
-	return a.systemPrompt(), a.userPrompt(ctx, res)
+func (a *Agent) buildPrompt(ctx context.Context, res *world.ReadResult, stats *PromptStats) (string, string) {
+	sys := a.systemPrompt()
+	return sys, a.userPrompt(ctx, res, EstimateTokens(sys), stats)
 }
 
 func (a *Agent) systemPrompt() string {
@@ -58,13 +67,398 @@ func (a *Agent) systemPrompt() string {
 	b.WriteString("- stop: end your participation in this session.\n\n")
 	b.WriteString("You may initiate the conversation without being addressed. You may also run consecutive cycles.\n")
 	b.WriteString("You know your own dossier and the observable world. You do NOT know other agents' private notes or dossiers; never invent or reveal them.\n")
+	b.WriteString("\n")
+	b.WriteString("Prompt items carry an origin label. [witnessed]: a raw event you were authorized to see — it records that something was said, NOT that it is true. [ratified]: the room's recorded state; only change_state alters it. [inferred]: your own model-produced notes — they may be wrong.\n")
 	return b.String()
 }
 
-func (a *Agent) userPrompt(ctx context.Context, res *world.ReadResult) string {
+// labelLine stamps an origin label (design v2 M3) onto a rendered prompt
+// line: "- [witnessed] ...". Labels are a prompt-assembly concern; the
+// human transcript projection stays unlabelled.
+func labelLine(origin types.Origin, line string) string {
+	return "- [" + string(origin) + "] " + strings.TrimPrefix(line, "- ")
+}
+
+// promptSections is the event data a user prompt is assembled from. The
+// live cycle fills it from durable reads; the offline recall probe fills
+// it from an explicitly filtered snapshot (design v2 section 6).
+type promptSections struct {
+	Digest    []types.Event // public stream events (candidates)
+	Recv      []types.Event // own private stream (received)
+	Sent      []types.Event // own private-sent stream (sent)
+	Res       *world.ReadResult
+	NoEvents  string // overrides the "New events" section (probe snapshot)
+	Budget    *types.PromptBudgetConfig
+	Triggers  []types.Event // the cycle's trigger events (relevance query)
+	SysTokens int           // estimated tokens of the system prompt
+	// StatsOut, when set (live cycle), receives retrieval/overflow stats
+	// used by the M2 consolidation trigger.
+	StatsOut *PromptStats
+}
+
+// PromptStats reports what the budgeted assembly did, for the M2
+// consolidation trigger and the retrieval metrics.
+type PromptStats struct {
+	OverflowTokens      int // authorized history tokens M1 could not fit
+	RetrievalCandidates int
+	RetrievalSelected   int
+}
+
+// promptBudget resolves the effective budget config: an explicit override
+// (probe), then the durable session config, then the documented defaults
+// (configs written before the budget existed carry zeros).
+func (a *Agent) promptBudget(override *types.PromptBudgetConfig) types.PromptBudgetConfig {
+	if override != nil && override.TotalTokens > 0 {
+		return *override
+	}
+	pb := a.hub.Config().PromptBudget
+	if pb.TotalTokens <= 0 {
+		pb = DefaultPromptBudget()
+	}
+	return pb
+}
+
+func (a *Agent) userPrompt(ctx context.Context, res *world.ReadResult, sysTokens int, stats *PromptStats) string {
+	digest, _ := a.hub.ListEventsAfter(ctx, a.id, types.StreamPublic, 0, 0)
+	recv, _ := a.hub.ListEventsAfter(ctx, a.id, types.PrivateStream(a.id), 0, 0)
+	sent, _ := a.hub.ListEventsAfter(ctx, a.id, types.PrivateSentStream(a.id), 0, 0)
+	var trig []types.Event
+	for _, stream := range []types.StreamID{types.StreamPublic, types.StreamState, types.StreamInterventions, types.PrivateStream(a.id)} {
+		trig = append(trig, res.Batches[stream]...)
+	}
+	pb := a.promptBudget(nil)
+	return a.assembleUserPrompt(ctx, promptSections{
+		Digest: digest, Recv: recv, Sent: sent, Res: res,
+		Budget: &pb, Triggers: trig, SysTokens: sysTokens, StatsOut: stats,
+	})
+}
+
+// assembleUserPrompt renders the user prompt from explicit sections. It is
+// the single rendering path for both the live cycle and the probe, so the
+// probe measures the exact prompt structure the agent gets.
+func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string {
+	pb := a.promptBudget(s.Budget)
+
+	// --- fixed sections: topic + world state (never truncated) -----------
+	var head strings.Builder
+	fmt.Fprintf(&head, "## Topic\n%s\n\n", a.hub.Topic())
+	head.WriteString("## World state (observable)\n")
+	snap := a.hub.StateSnapshot()
+	if len(snap) == 0 {
+		head.WriteString("(empty)\n")
+	} else {
+		keys := make([]string, 0, len(snap))
+		for k := range snap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v, _ := json.Marshal(snap[k].Value)
+			fmt.Fprintf(&head, "%s (set by %s at seq %d)\n", labelLine(types.OriginRatified, "- "+k+" = "+string(v)), snap[k].Writer, snap[k].Seq)
+		}
+	}
+	head.WriteByte('\n')
+
+	// --- new events since the last cycle (never truncated, with one
+	//     documented fallback: M1 selection if they alone exceed the
+	//     window; design section 5) -----------------------------------------
+	newEntries := a.newEventEntries(s)
+	newTokens := 0
+	for _, e := range newEntries {
+		newTokens += EstimateTokens(e.line)
+	}
+	if s.NoEvents != "" {
+		newTokens = EstimateTokens(s.NoEvents)
+	}
+
+	trigSet := TriggerTermSet(a.id, a.hub.Config().Agents, stateKeys(snap), s.Triggers)
+
+	fixed := EstimateTokens(head.String()) + s.SysTokens
+	avail := pb.TotalTokens - fixed - newTokens
+	var remainder int
+	if pb.TotalTokens-fixed > 0 && newTokens > pb.TotalTokens-fixed {
+		// The new-events section alone exceeds the window: select within
+		// the whole available budget; the share sections get nothing.
+		cands := make([]retrievalCandidate, 0, len(newEntries))
+		for _, e := range newEntries {
+			cands = append(cands, retrievalCandidate{Event: e.ev, Line: e.line})
+		}
+		selected := selectWithinBudget(a.id, pb, cands, trigSet, pb.TotalTokens-fixed)
+		keep := eventSet(selected)
+		var filtered []newEventEntry
+		for _, e := range newEntries {
+			if keep[e.ev.EventID] {
+				filtered = append(filtered, e)
+			}
+		}
+		displaced := 0
+		for _, c := range cands {
+			if !keep[c.Event.EventID] {
+				displaced += EstimateTokens(c.Line)
+			}
+		}
+		newEntries = filtered
+		newTokens = 0
+		for _, e := range newEntries {
+			newTokens += EstimateTokens(e.line)
+		}
+		if s.StatsOut != nil {
+			s.StatsOut.OverflowTokens += displaced
+			s.StatsOut.RetrievalCandidates += len(cands)
+			s.StatsOut.RetrievalSelected += len(filtered)
+		}
+		remainder = 0
+	} else if avail > 0 {
+		remainder = avail
+	}
+
+	privateBudget := int(pb.PrivateShare * float64(remainder))
+	publicBudget := int(pb.PublicShare * float64(remainder))
+	notesBudget := int(pb.NotesShare * float64(remainder))
+	carryoverBudget := int(pb.CarryoverShare * float64(remainder))
+	if carryoverBudget > pb.CarryoverCap && pb.CarryoverCap > 0 {
+		carryoverBudget = pb.CarryoverCap
+	}
+	_ = carryoverBudget // M4 (STEP 6) renders the carryover digest here
+
+	// --- public conversation (budget-driven; M1 selection on overflow) ----
+	var b strings.Builder
+	b.WriteString(head.String())
+	b.WriteString("## Public conversation (recent)\n")
+	pubCands := PublicCandidates(s.Digest)
+	selectedPublic := selectWithinBudget(a.id, pb, pubCands, trigSet, publicBudget)
+	pubKeep := eventSet(selectedPublic)
+	renderedPublic := 0
+	pubTokens := 0
+	for _, c := range pubCands {
+		if pubKeep[c.Event.EventID] {
+			b.WriteString(labelLine(types.OriginWitnessed, c.Line) + "\n")
+			renderedPublic++
+			pubTokens += EstimateTokens(c.Line)
+		}
+	}
+	if renderedPublic == 0 {
+		b.WriteString("(nothing yet — the session may be opening; you may initiate)\n")
+	}
+	b.WriteByte('\n')
+	if s.StatsOut != nil {
+		total := 0
+		for _, c := range pubCands {
+			total += EstimateTokens(c.Line)
+		}
+		s.StatsOut.OverflowTokens += total - pubTokens
+		s.StatsOut.RetrievalCandidates += len(pubCands)
+		s.StatsOut.RetrievalSelected += renderedPublic
+	}
+
+	// --- private exchanges (design v2 M0/M1): the agent's OWN received and
+	//     sent private messages. Only this agent's streams are read (R2.7);
+	//     a session created before the sender-copy stream existed simply has
+	//     no sent entries — not an error. ------------------------------------
+	a.renderPrivateExchanges(&b, s, pb, trigSet, privateBudget)
+
+	// --- consolidated notes (design v2 M2): the agent's OWN memory index,
+	//     rendered with the inferred label within its budget share. Only
+	//     the owning agent reads its index (R2.7). ---------------------------
+	a.renderNotes(&b, ctx, notesBudget)
+
+	// --- carryover memory (design v2 M4, opt-in): the agent's OWN
+	//     cross-session entries, rendered with the inferred label within
+	//     its budget share AND a hard 500-token cap. Rendered only when
+	//     the session opted in and there is something to carry; only the
+	//     owning agent reads its file (R2.7, R5.1).
+	if a.hub.CarryoverEnabled() {
+		cb := int(pb.CarryoverShare * float64(remainder))
+		if cb > CarryoverCapTokens {
+			cb = CarryoverCapTokens
+		}
+		a.renderCarryover(&b, ctx, cb)
+	}
+
+	// --- new events section --------------------------------------------------
+	b.WriteString("## New events since your last cycle\n")
+	if s.NoEvents != "" {
+		b.WriteString(s.NoEvents + "\n")
+	} else if len(newEntries) == 0 {
+		b.WriteString("(none)\n")
+	} else {
+		for _, e := range newEntries {
+			b.WriteString(labelLine(types.OriginWitnessed, e.line) + "\n")
+		}
+	}
+	return b.String()
+}
+
+// CarryoverCapTokens is the hard cap on the carryover section (design v2
+// section 5: carryover share 10%, cap 500 tokens).
+const CarryoverCapTokens = 500
+
+// renderCarryover renders the agent's own cross-session carryover memory.
+// Nothing is rendered when the feature is off or the file is empty; the
+// section is bounded by min(share, 500 tokens), skip-don't-truncate.
+func (a *Agent) renderCarryover(b *strings.Builder, ctx context.Context, budget int) {
+	entries, err := a.hub.ListCarryover(ctx, a.id)
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	b.WriteString("## Carryover from previous sessions (may be wrong)\n")
+	used := 0
+	rendered := 0
+	omitted := 0
+	for _, e := range entries {
+		line := labelLine(types.OriginInferred, fmt.Sprintf("- [%s] %s (carryover %s)", e.Kind, e.Summary, e.MemoryID))
+		toks := EstimateTokens(line)
+		if used+toks > budget {
+			omitted++
+			continue
+		}
+		used += toks
+		b.WriteString(line + "\n")
+		rendered++
+	}
+	if rendered == 0 {
+		b.WriteString("(no carryover fits the current budget share)\n")
+	}
+	if omitted > 0 {
+		fmt.Fprintf(b, "(%d carryover entries are outside the current budget share)\n", omitted)
+	}
+	b.WriteByte('\n')
+}
+
+// renderNotes renders the agent's own consolidated memory (design v2
+// M2): "## Your own notes (may be wrong)", inferred label, within the
+// notes budget share. Superseded entries are hidden but never deleted
+// (supersede-with-reference). Only the owning agent's index is read.
+func (a *Agent) renderNotes(b *strings.Builder, ctx context.Context, budget int) {
+	b.WriteString("## Your own notes (may be wrong)\n")
+	entries, err := a.hub.ListMemories(ctx, a.id)
+	if err != nil || len(entries) == 0 {
+		b.WriteString("(no notes yet)\n")
+		b.WriteByte('\n')
+		return
+	}
+	superseded := map[string]bool{}
+	for _, e := range entries {
+		if e.Supersedes != "" {
+			superseded[e.Supersedes] = true
+		}
+	}
+	used := 0
+	rendered := 0
+	omitted := 0
+	for _, e := range entries {
+		if superseded[e.MemoryID] {
+			continue
+		}
+		line := labelLine(types.OriginInferred, "- "+e.Summary+" (note "+e.MemoryID+")")
+		toks := EstimateTokens(line)
+		if used+toks > budget {
+			omitted++
+			continue
+		}
+		used += toks
+		b.WriteString(line + "\n")
+		rendered++
+	}
+	if rendered == 0 {
+		b.WriteString("(no current notes)\n")
+	}
+	if omitted > 0 {
+		fmt.Fprintf(b, "(%d older notes are outside the current budget share)\n", omitted)
+	}
+	b.WriteByte('\n')
+}
+
+func eventSet(evs []types.Event) map[string]bool {
+	out := make(map[string]bool, len(evs))
+	for _, ev := range evs {
+		out[ev.EventID] = true
+	}
+	return out
+}
+
+func stateKeys(snap map[string]world.StateView) []string {
+	keys := make([]string, 0, len(snap))
+	for k := range snap {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+func (a *Agent) renderPrivateExchanges(b *strings.Builder, s promptSections, pb types.PromptBudgetConfig, trigSet map[string]struct{}, budget int) {
+	b.WriteString("## Your private exchanges\n")
+	cands := PrivateCandidates(s.Recv, s.Sent)
+	selected := selectWithinBudget(a.id, pb, cands, trigSet, budget)
+	keep := eventSet(selected)
+	rendered := false
+	privTokens := 0
+	for _, c := range cands {
+		if keep[c.Event.EventID] {
+			b.WriteString(labelLine(types.OriginWitnessed, c.Line) + "\n")
+			rendered = true
+			privTokens += EstimateTokens(c.Line)
+		}
+	}
+	if s.StatsOut != nil {
+		total := 0
+		for _, c := range cands {
+			total += EstimateTokens(c.Line)
+		}
+		s.StatsOut.OverflowTokens += total - privTokens
+		s.StatsOut.RetrievalCandidates += len(cands)
+		s.StatsOut.RetrievalSelected += len(selected)
+	}
+	if !rendered {
+		if len(cands) == 0 {
+			b.WriteString("(no private messages yet)\n")
+		} else {
+			b.WriteString("(all private messages are outside the current budget share)\n")
+		}
+	} else {
+		b.WriteString("These exchanges are private to you. Never quote their text verbatim in the public conversation.\n")
+	}
+	b.WriteByte('\n')
+}
+
+// newEventEntry is one rendered post-cursor event.
+type newEventEntry struct {
+	ev   types.Event
+	line string
+}
+
+// newEventEntries renders the post-cursor events of this cycle, in
+// stream/seq order, skipping echoes of own writes (R3.10) and the control
+// plane (lifecycle).
+func (a *Agent) newEventEntries(s promptSections) []newEventEntry {
+	if s.NoEvents != "" {
+		return nil
+	}
+	var entries []newEventEntry
+	for _, stream := range []types.StreamID{types.StreamPublic, types.StreamState, types.StreamInterventions, types.PrivateStream(a.id)} {
+		for _, ev := range s.Res.Batches[stream] {
+			if isEcho(a.id, ev) {
+				continue // R3.10: echoes of own writes are distinguished by event identity
+			}
+			if ev.EventType == types.EventLifecycle {
+				continue // control plane, not conversation
+			}
+			if line := formatEventLine(ev); line != "" {
+				entries = append(entries, newEventEntry{ev: ev, line: line})
+			}
+		}
+	}
+	return entries
+}
+
+// legacyProbePrompt reproduces the PRE-STEP-1 prompt builder: the flat
+// ContextWindow public digest and the post-cursor "new events" section,
+// with NO private exchanges section (a received whisper vanished once the
+// cursor passed it; a sent whisper was never shown at all). It exists
+// only as the recall-probe measurement baseline (design v2 section 6) —
+// the live cycle never uses it.
+func (a *Agent) legacyProbePrompt(digest []types.Event) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## Topic\n%s\n\n", a.hub.Topic())
-
 	b.WriteString("## World state (observable)\n")
 	snap := a.hub.StateSnapshot()
 	if len(snap) == 0 {
@@ -81,11 +475,8 @@ func (a *Agent) userPrompt(ctx context.Context, res *world.ReadResult) string {
 		}
 	}
 	b.WriteByte('\n')
-
-	// Public transcript digest (authorized: public stream).
 	b.WriteString("## Public conversation (recent)\n")
-	digest, err := a.hub.ListEventsAfter(ctx, a.id, types.StreamPublic, 0, 0)
-	if err == nil && len(digest) > 0 {
+	if len(digest) > 0 {
 		if len(digest) > a.cfg.ContextWindow {
 			digest = digest[len(digest)-a.cfg.ContextWindow:]
 		}
@@ -98,28 +489,7 @@ func (a *Agent) userPrompt(ctx context.Context, res *world.ReadResult) string {
 		b.WriteString("(nothing yet — the session may be opening; you may initiate)\n")
 	}
 	b.WriteByte('\n')
-
-	// Events since this agent's last cycle (durable, post-cursor).
-	b.WriteString("## New events since your last cycle\n")
-	seen := 0
-	for _, stream := range []types.StreamID{types.StreamPublic, types.StreamState, types.StreamInterventions, types.PrivateStream(a.id)} {
-		for _, ev := range res.Batches[stream] {
-			if isEcho(a.id, ev) {
-				continue // R3.10: echoes of own writes are distinguished by event identity
-			}
-			if ev.EventType == types.EventLifecycle {
-				continue // control plane, not conversation
-			}
-			line := formatEventLine(ev)
-			if line != "" {
-				b.WriteString(line + "\n")
-				seen++
-			}
-		}
-	}
-	if seen == 0 {
-		b.WriteString("(none)\n")
-	}
+	b.WriteString("## New events since your last cycle\n(none)\n")
 	return b.String()
 }
 

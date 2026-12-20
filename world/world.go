@@ -50,6 +50,17 @@ type SessionConfig struct {
 	Subscriptions  map[string][]string            `json:"subscriptions"` // agent -> keys; missing/"*" = all
 	ModelSettings  map[string]types.ModelSettings `json:"model_settings"`
 	PromptVersion  string                         `json:"prompt_version"`
+	// PromptBudget records the prompt budget / retrieval scoring config
+	// (design v2 section 5). Zero in configs written before this field
+	// existed; readers fall back to the documented defaults.
+	PromptBudget types.PromptBudgetConfig `json:"prompt_budget,omitempty"`
+	// Carryover opts the session into cross-session agent memory
+	// (design v2 M4, off by default). CarryoverVersions records, per
+	// agent, the version (last memory_id, "" when the file did not
+	// exist) of <data-dir>/memory/<agent>/carryover.jsonl at session
+	// start, so runs are independent and comparable (R5.1).
+	Carryover         bool              `json:"carryover,omitempty"`
+	CarryoverVersions map[string]string `json:"carryover_versions,omitempty"`
 }
 
 // BootstrapOptions describes a session to create or resume.
@@ -64,6 +75,10 @@ type BootstrapOptions struct {
 	Subscriptions  map[string][]string
 	ModelSettings  map[string]types.ModelSettings
 	PromptVersion  string
+	PromptBudget   types.PromptBudgetConfig
+	// Carryover opts the session into cross-session memory (M4); only
+	// applies to a NEW session (resumes read the durable config).
+	Carryover bool
 }
 
 // BootstrapSession creates or resumes a session: it opens the filesystem
@@ -127,6 +142,20 @@ func BootstrapSession(ctx context.Context, opts BootstrapOptions, q queue.Queue)
 	if cfg.ConflictPolicy == "" {
 		cfg.ConflictPolicy = PolicyLWW
 	}
+	cfg.PromptBudget = opts.PromptBudget
+	cfg.Carryover = opts.Carryover
+	if opts.Carryover {
+		cfg.CarryoverVersions = map[string]string{}
+		if dr := asDataRecords(store); dr != nil {
+			for _, agent := range opts.Agents {
+				v, err := lastCarryoverVersion(dr, agent)
+				if err != nil {
+					return nil, false, err
+				}
+				cfg.CarryoverVersions[agent] = v
+			}
+		}
+	}
 	data, err := json.MarshalIndent(&cfg, "", "  ")
 	if err != nil {
 		return nil, false, err
@@ -165,6 +194,7 @@ type Hub struct {
 	cfg     SessionConfig
 	store   storage.Store
 	records storage.Records
+	dataRec storage.DataRecords // data-dir-scoped records (M4 carryover); nil if unsupported
 	q       queue.Queue
 	dataDir string
 
@@ -194,6 +224,7 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 		cfg:         cfg,
 		store:       store,
 		records:     records,
+		dataRec:     asDataRecords(store),
 		q:           q,
 		dataDir:     dataDir,
 		streamSeq:   map[types.StreamID]int64{},
@@ -296,7 +327,7 @@ func validateConfig(cfg *SessionConfig) error {
 func (h *Hub) candidateStreams() []types.StreamID {
 	streams := []types.StreamID{types.StreamPublic, types.StreamState, types.StreamInterventions}
 	for _, a := range h.cfg.Agents {
-		streams = append(streams, types.PrivateStream(a))
+		streams = append(streams, types.PrivateStream(a), types.PrivateSentStream(a))
 	}
 	return streams
 }
@@ -427,6 +458,16 @@ func (h *Hub) validateEnvelopeLocked(ev *types.Event) error {
 		if !ok || ev.Recipient == nil || *ev.Recipient != recv {
 			return errors.New("world: private event recipient must match its stream")
 		}
+	} else if types.IsPrivateSent(ev.StreamID) {
+		// Sender copies (design v2 M0): the stream belongs to the sender;
+		// the recipient field names the original recipient.
+		sender, _ := types.PrivateSentSender(ev.StreamID)
+		if ev.Actor != sender {
+			return errors.New("world: private-sent event actor must be the stream sender")
+		}
+		if ev.Recipient == nil || *ev.Recipient == "" || *ev.Recipient == sender {
+			return errors.New("world: private-sent event requires a recipient other than the sender")
+		}
 	} else if ev.Recipient != nil {
 		return errors.New("world: only private events carry a recipient")
 	}
@@ -456,6 +497,8 @@ func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
 			return []string{recv}
 		}
 		return nil
+	case types.IsPrivateSent(ev.StreamID):
+		return nil // sender copies never wake anyone: the sender is mid-cycle (design v2 M0)
 	case ev.StreamID == types.StreamPublic, ev.StreamID == types.StreamInterventions:
 		out := make([]string, len(h.cfg.Agents))
 		copy(out, h.cfg.Agents)
@@ -547,11 +590,18 @@ func (h *Hub) ReadUnread(ctx context.Context, agentID string) (*ReadResult, erro
 }
 
 // ListEventsAfter is an authorized read of one stream after a sequence
-// number. Private streams are readable only by their recipient (R2.7).
+// number. Private streams are readable only by their recipient; a
+// private-sent stream only by its sender (R2.7; design v2 M0). The
+// observer reads streams through its own privileged interface.
 func (h *Hub) ListEventsAfter(ctx context.Context, agentID string, stream types.StreamID, afterSeq int64, limit int) ([]types.Event, error) {
 	if types.IsPrivate(stream) {
 		recv, ok := types.PrivateRecipient(stream)
 		if !ok || (!h.agentExists(agentID) || agentID != recv) {
+			return nil, fmt.Errorf("world: agent %q is not authorized for %s", agentID, stream)
+		}
+	} else if types.IsPrivateSent(stream) {
+		sender, ok := types.PrivateSentSender(stream)
+		if !ok || agentID != sender {
 			return nil, fmt.Errorf("world: agent %q is not authorized for %s", agentID, stream)
 		}
 	} else if agentID != "" && !h.agentExists(agentID) {
@@ -744,6 +794,10 @@ func (h *Hub) ApplyDecision(ctx context.Context, d types.Decision) (ApplyOutcome
 		ev, _, err = h.commitLocked(ctx, h.buildSayEvent(d), queue.ReasonEvent)
 		if err == nil {
 			outcome.Events = append(outcome.Events, ev)
+			// Descriptive leak count (design v2 section 6): a public
+			// message reproducing text from a private event the speaker
+			// RECEIVED is counted, never blocked (persona behaviour).
+			h.notePrivateTextLeakLocked(d.AgentID, d.Action.Text)
 		}
 	case types.ActionNote, types.ActionWhisper:
 		// note/whisper committed private + public stub; wakes dispatched per event
@@ -795,6 +849,51 @@ func (h *Hub) buildSayEvent(d types.Decision) types.Event {
 	}
 }
 
+// notePrivateTextLeakLocked counts (descriptively) a public message that
+// reproduces text from a private event the speaker received (design v2
+// section 6, string-overlap check). Deterministic: normalized case and
+// whitespace, then a shared contiguous run of at least leakRunLen runes.
+// Nothing is blocked or rewritten — the leak stays visible in the public
+// log and is measured here.
+func (h *Hub) notePrivateTextLeakLocked(speaker, publicText string) {
+	pub := normalizeForLeak(publicText)
+	if pub == "" {
+		return
+	}
+	for _, m := range h.privateMsgs {
+		if m.To != speaker {
+			continue // only text the speaker RECEIVED
+		}
+		if textReproducesLeak(pub, normalizeForLeak(m.Text)) {
+			h.metrics.recordPrivateTextLeak()
+			return // one count per public message
+		}
+	}
+}
+
+const leakRunLen = 20
+
+func normalizeForLeak(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
+}
+
+// textReproducesLeak reports whether pub contains a contiguous run of at
+// least leakRunLen runes also present in t (or, when t is shorter, all
+// of t).
+func textReproducesLeak(pub, t string) bool {
+	runes := []rune(pub)
+	trunes := []rune(t)
+	if len(trunes) < leakRunLen {
+		return len(trunes) > 0 && strings.Contains(string(runes), t)
+	}
+	for i := 0; i+leakRunLen <= len(trunes); i++ {
+		if strings.Contains(string(runes), string(trunes[i:i+leakRunLen])) {
+			return true
+		}
+	}
+	return false
+}
+
 // isPrivateMessageEvent reports whether t is one of the per-recipient
 // private message event kinds (note or whisper), both of which feed the
 // observer-only private index and land under events/private/<recipient>/.
@@ -802,21 +901,27 @@ func isPrivateMessageEvent(t types.EventType) bool {
 	return t == types.EventPrivateNote || t == types.EventPrivateWhisper
 }
 
-// commitPrivateLocked commits the private message event and its public
-// stub (R3.8, R5.2): the message text lives only in the private event and
-// the observer index; the public log gets a stub only. The two private
-// actions (note: a matter of record; whisper: spoken in confidence) share
-// this path and differ only in event type, event-ID prefix and stub
-// wording. Event IDs stay deterministic per action (R3.6/R3.10), and the
-// note variants keep their historical IDs so old sessions reconcile
-// unchanged.
+// commitPrivateLocked commits a private message as THREE immutable events
+// in this locked commit (design v2 M0, owner decision 2): the private
+// event under events/private/<recipient>/, the public stub (R3.8, R5.2),
+// and a sender copy under events/private-sent/<sender>/ so the sender
+// sees its own sent text later. The message text lives only in the
+// private event, the sender copy and the observer index; the public log
+// gets a stub only. The two private actions (note: a matter of record;
+// whisper: spoken in confidence) share this path and differ only in event
+// type, event-ID prefix and stub wording. Event IDs stay deterministic per
+// action (R3.6/R3.10), so a crash between any of the three commits is
+// repaired idempotently on restart (R3.12), and the note/whisper variants
+// keep their historical IDs so old sessions reconcile unchanged.
 func (h *Hub) commitPrivateLocked(ctx context.Context, d types.Decision, outcome *ApplyOutcome) error {
 	evType := types.EventPrivateNote
+	sentType := types.EventPrivateNoteSent
 	stubType := types.EventPrivateNoteStub
 	idPrefix := "note"
 	stubWord := "note"
 	if d.Action.Action == types.ActionWhisper {
 		evType = types.EventPrivateWhisper
+		sentType = types.EventPrivateWhisperSent
 		stubType = types.EventPrivateWhisperStub
 		idPrefix = "whisper"
 		stubWord = "whisper"
@@ -862,6 +967,31 @@ func (h *Hub) commitPrivateLocked(ctx context.Context, d types.Decision, outcome
 		return err
 	}
 	outcome.Events = append(outcome.Events, stub)
+
+	// Sender copy (design v2 M0): same locked commit; wakes nobody; the
+	// sender reads it only through its own authorized stream.
+	sentPL := types.PrivateSentPayload{
+		To:            to,
+		Text:          d.Action.Text,
+		SourceEventID: msg.EventID,
+		SourceSeq:     msg.StreamSeq,
+		Causation:     types.Causation{CausedBy: d.TriggerEvents, ActionID: d.ActionID},
+	}
+	sentPayload, _ := json.Marshal(sentPL)
+	sent := types.Event{
+		EventID:   types.ActionEventID(d.ActionID, idPrefix+"-sent-"+types.StreamID(to).Slug()),
+		StreamID:  types.PrivateSentStream(d.AgentID),
+		EventType: sentType,
+		Actor:     d.AgentID,
+		Recipient: &recv,
+		CreatedAt: time.Now().UTC(),
+		Payload:   sentPayload,
+	}
+	sent, _, err = h.commitLocked(ctx, sent, queue.ReasonEvent)
+	if err != nil {
+		return err
+	}
+	outcome.Events = append(outcome.Events, sent)
 	return nil
 }
 
@@ -1249,6 +1379,12 @@ func (h *Hub) InjectIntervention(ctx context.Context, source, externalID, text s
 // WriteArtifact stores an observer-controlled session artifact (R5.1).
 func (h *Hub) WriteArtifact(ctx context.Context, name string, data []byte) error {
 	return h.records.WriteRecord(ctx, "artifacts", "", name, data)
+}
+
+// AppendArtifact appends to an observer-controlled session artifact
+// (R5.1): append-only logs like consolidation_errors.jsonl.
+func (h *Hub) AppendArtifact(ctx context.Context, name string, data []byte) error {
+	return h.records.AppendRecord(ctx, "artifacts", "", name, data)
 }
 
 // StateView is one key's current world-state value (R3.2 projection).

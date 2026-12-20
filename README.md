@@ -28,6 +28,53 @@ say(text) | note(to, text) | whisper(to, text) | change_state(k,v) | wait | stop
 Both private actions commit a per-recipient event under
 `events/private/<recipient>/` plus a public stub (`passes a private note/whisper
 to X`) — the public log records that a message was passed, never what it said.
+A third immutable event — a **sender copy** under
+`events/private-sent/<sender>/` — lets the sender see its own text later; the
+public log still never carries content (design v2 M0).
+
+## Agent memory (design v2)
+
+Agents remember, within and (opt-in) across sessions, under strict access
+control. All access decisions live in the world layer; an agent's code path
+reaches only its own memory (R2.7):
+
+- **M0 — private history in the prompt.** Each agent's prompt carries the
+  private exchanges it is party to (received and sent), labelled by origin.
+- **M1 — budget-driven retrieval.** The prompt is assembled under a token
+  budget (config recorded in `session.json`) with fixed section shares; the public digest is selected deterministically by
+  `w_recency·recency + w_relevance·relevance + w_salience·salience`, and the
+  probe below measures recall before/after.
+- **M2 — bounded consolidation.** When the prompt overflows, one bounded LLM
+  pass distills raw events into the agent's own memory index
+  (`<session>/memory/<agent>/index.jsonl`), with provenance to the source
+  events and a resume point; notes render under *"Your own notes (may be
+  wrong)"*. A single pass also runs at session end.
+- **M3 — origin labels.** Every prompt item is labelled `witnessed`
+  (raw event — it records what was *said*, not that it is *true*),
+  `ratified` (committed state), or `inferred` (model-produced memory).
+- **M4 — carryover memory (opt-in, off by default).** `-carryover` distills
+  each agent's session-end note into a cross-session file
+  (`<data-dir>/memory/<agent>/carryover.jsonl`); the next session renders it
+  only in the owning agent's prompt, labelled `[inferred]`, and records the
+  starting file version so runs stay comparable (R5.1).
+
+An **offline recall probe** (observer-run, not part of a session) scores how
+much relevant private history a prompt actually retains, before and after the
+memory changes:
+
+```
+./corridor -probe <session-id> -probe-agent <name> [-probe-position <seq>] [-probe-legacy] [-probe-total-tokens <n>] [-probe-llm]
+```
+
+It writes `artifacts/recall_probe_<agent>_<mode>.json`; `-probe-legacy`
+rebuilds the pre-memory prompt for the baseline.
+
+The session metrics artifact additionally reports `memory_entries_total`,
+`memory_consolidations`, `memory_supersessions`, `consolidation_tokens`,
+`carryover_entries_appended`, `retrieval_candidates`, `retrieval_selected`
+and a descriptive `private_text_leaks` count (public messages that reproduce
+received private text — measured, never blocked). See
+`local-docs/spec_amendment_memory.md` for the deviations this build records.
 
 ## Personas
 
@@ -65,15 +112,20 @@ Useful flags:
 | `-personas` | persona directory (default `personas-at-crisis`) |
 | `-agents` | comma-separated subset of persona names to run |
 | `-private` | enable the note/whisper channel (default on) |
+| `-carryover` | opt into cross-session carryover memory (M4, default off) |
+| `-probe`, `-probe-agent` | offline recall probe against an existing session |
 | `-max-llm-calls`, `-max-wall-clock` | session budgets; exhaustion ends the session durably |
 | `-session-id` | resume an existing session instead of creating one |
 
 Everything lands under `-data-dir` (default `corridor-data/<session>/`):
-`events/` (public, state, interventions, `private/<recipient>/`),
-`decisions/`, `checkpoints/`, `projections/` (public transcript, state
-snapshot, observer-only private index) and `artifacts/metrics.json` —
-including `actions_by_type` and `notes_sent_by_recipient` counters, so
-whisper activity is visible without manual counting.
+`events/` (public, state, interventions, `private/<recipient>/`,
+`private-sent/<sender>/`), `decisions/`, `checkpoints/`, `projections/`
+(public transcript, state snapshot, observer-only private index),
+`memory/<agent>/index.jsonl` (consolidated notes) and
+`artifacts/metrics.json` — including `actions_by_type`,
+`notes_sent_by_recipient` and the memory counters above, so memory and
+whisper activity are visible without manual counting. Cross-session
+carryover lives one level up, under `<data-dir>/memory/<agent>/`.
 
 Session folders are **historical evidence**: the runner never rewrites them,
 and old sessions resume via reconciliation.
@@ -85,6 +137,7 @@ go build ./... && go vet ./... && go test ./... -race && gofmt -l .
 ```
 
 The suite includes the T8 privacy regressions (private text appears only
-under the recipient's stream and in the recipient's prompt — never in the
-public log, transcript or any other agent's prompt) and the persona-load
-tests that make whispering deterministic-by-design rather than luck.
+under the party's streams and in the party's prompts — never in the public
+log, transcript or any other agent's prompt), the origin-label and
+consolidation/carryover isolation regressions, and the persona-load tests
+that make whispering deterministic-by-design rather than luck.

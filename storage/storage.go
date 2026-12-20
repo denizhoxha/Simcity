@@ -65,6 +65,11 @@ type Records interface {
 	// scope may be "" (e.g. the artifacts category).
 	WriteRecord(ctx context.Context, category, scope, name string, data []byte) error
 
+	// AppendRecord appends data to <session>/<category>/<scope>/<name>,
+	// creating it if needed. Used for append-only logs (the memory index,
+	// R4.2); existing bytes are never rewritten.
+	AppendRecord(ctx context.Context, category, scope, name string, data []byte) error
+
 	// ReadRecord returns the record, or ErrNotFound.
 	ReadRecord(ctx context.Context, category, scope, name string) ([]byte, error)
 
@@ -82,4 +87,16 @@ type Records interface {
 
 	// Session returns the session this Records instance is scoped to.
 	Session() string
+}
+
+// DataRecords stores DATA-DIR-scoped records under
+// <data-dir>/<category>/<scope>/<name> — outside any one session. Used
+// for cross-session agent memory (design v2 M4 carryover, R5.1).
+type DataRecords interface {
+	// AppendDataRecord appends data to <data-dir>/<category>/<scope>/<name>,
+	// creating it if needed; existing bytes are never rewritten.
+	AppendDataRecord(category, scope, name string, data []byte) error
+
+	// ReadDataRecord returns the record, or ErrNotFound.
+	ReadDataRecord(category, scope, name string) ([]byte, error)
 }
