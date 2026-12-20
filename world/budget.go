@@ -112,6 +112,17 @@ func (h *Hub) BeginEndPassCall() error {
 	return h.beginLLMCall(true)
 }
 
+// BeginEndPassRepairCall accounts one end-pass repair attempt: it uses
+// the end-pass reserve when a slot is left, otherwise the regular call
+// budget when it has room, and is refused when neither does. Budgets
+// stay hard: a refused repair means the step counts as failed.
+func (h *Hub) BeginEndPassRepairCall() error {
+	if err := h.beginLLMCall(true); err == nil {
+		return nil
+	}
+	return h.beginLLMCall(false)
+}
+
 func (h *Hub) beginLLMCall(allowReserve bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -168,6 +179,10 @@ func (h *Hub) RecordCarryoverAppended(n int) { h.metrics.recordCarryoverAppended
 // RecordEndPassOutcome counts one session-end-pass outcome per agent:
 // every outcome is visible in the metrics.
 func (h *Hub) RecordEndPassOutcome(outcome string) { h.metrics.recordEndPass(outcome) }
+
+// RecordEndPassRepaired counts one session-end-pass step whose invalid
+// answer was repaired by the one repair attempt.
+func (h *Hub) RecordEndPassRepaired() { h.metrics.recordEndPassRepaired() }
 
 // RecordCarryoverPath counts which path produced a session-end carryover
 // entry: true = distilled with a model call, false = fallback

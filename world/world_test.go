@@ -86,7 +86,7 @@ func readPublic(t *testing.T, hub *world.Hub) []types.Event {
 }
 
 // Basic event delivery — a relevant agent wakes after an event.
-func TestT1BasicEventDelivery(t *testing.T) {
+func TestBasicEventDelivery(t *testing.T) {
 	ctx := context.Background()
 	hub, _ := bootstrap(t, "Ada", "Bo", "Cy")
 
@@ -117,7 +117,7 @@ func TestT1BasicEventDelivery(t *testing.T) {
 }
 
 // Duplicate wake-up signals — no duplicate action application.
-func TestT2DuplicateWakeIdempotency(t *testing.T) {
+func TestDuplicateWakeIdempotency(t *testing.T) {
 	ctx := context.Background()
 	hub, _ := bootstrap(t, "Ada", "Bo")
 
@@ -163,7 +163,7 @@ func TestT2DuplicateWakeIdempotency(t *testing.T) {
 
 // Out-of-order wake-up signals — correct logical processing order.
 // Logical order comes from stream_seq, never from wake/listing order.
-func TestT3OutOfOrderWakeSignals(t *testing.T) {
+func TestOutOfOrderWakeSignals(t *testing.T) {
 	ctx := context.Background()
 	hub, _ := bootstrap(t, "Ada", "Bo")
 
@@ -195,7 +195,7 @@ func TestT3OutOfOrderWakeSignals(t *testing.T) {
 }
 
 // Message burst/coalescing — no actual message/event content lost.
-func TestT4BurstCoalescingNoContentLoss(t *testing.T) {
+func TestBurstCoalescingNoContentLoss(t *testing.T) {
 	ctx := context.Background()
 	hub, _ := bootstrap(t, "Ada", "Bo", "Cy")
 
@@ -231,7 +231,7 @@ func TestT4BurstCoalescingNoContentLoss(t *testing.T) {
 }
 
 // Runner crash — agent resumes from durable progress.
-func TestT5CrashRecoveryFromPersistedLifecycle(t *testing.T) {
+func TestCrashRecoveryFromPersistedLifecycle(t *testing.T) {
 	ctx := context.Background()
 	dir := ""
 	{
@@ -319,7 +319,7 @@ func TestT5CrashRecoveryFromPersistedLifecycle(t *testing.T) {
 
 // T5b: crash before a decision existed — EVENTS_READ pending is recovered
 // by re-reading (the interrupted LLM request may be repeated).
-func TestT5bCrashBeforeDecision(t *testing.T) {
+func TestCrashBeforeDecision(t *testing.T) {
 	ctx := context.Background()
 	hub, dir := bootstrap(t, "Ada", "Bo")
 	appendMessage(t, hub, "Bo", "context")
@@ -342,7 +342,7 @@ func TestT5bCrashBeforeDecision(t *testing.T) {
 }
 
 // Crash after action application — the action is not applied twice.
-func TestT6CrashAfterApplyNoDoubleApplication(t *testing.T) {
+func TestCrashAfterApplyNoDoubleApplication(t *testing.T) {
 	ctx := context.Background()
 	hub, dir := bootstrap(t, "Ada", "Bo")
 
@@ -402,7 +402,7 @@ func TestT6CrashAfterApplyNoDoubleApplication(t *testing.T) {
 }
 
 // Concurrent state changes — no silent lost updates.
-func TestT7ConcurrentStateChanges(t *testing.T) {
+func TestConcurrentStateChanges(t *testing.T) {
 	ctx := context.Background()
 	hub, _ := bootstrap(t, "A1", "A2", "A3", "A4", "A5", "A6")
 
@@ -468,7 +468,7 @@ func TestT7ConcurrentStateChanges(t *testing.T) {
 }
 
 // T7b: reject policy — conflicting writes are rejected, not silently applied.
-func TestT7bRejectPolicy(t *testing.T) {
+func TestRejectPolicy(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	q := queue.New()
@@ -527,7 +527,7 @@ func TestStateSubscriptions(t *testing.T) {
 
 // Export reconstruction — the human-readable transcript matches the
 // stored events.
-func TestT15TranscriptReconstruction(t *testing.T) {
+func TestTranscriptReconstruction(t *testing.T) {
 	ctx := context.Background()
 	hub, dir := bootstrap(t, "Ada", "Bo")
 

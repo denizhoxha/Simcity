@@ -43,6 +43,9 @@ type consolFake struct {
 	// provPrevWindow cites the first event ID of the previous consolidation
 	// request: a real, readable event that is outside the current window.
 	provPrevWindow bool
+	// provFakeIDOnce cites an unknown event ID in the FIRST consolidation
+	// call and a valid ID after: the session-end repair scenario.
+	provFakeIDOnce bool
 	// firstLongSummary answers the first consolidation with an over-long
 	// summary (repair loop), later ones with the normal summary.
 	firstLongSummary bool
@@ -73,10 +76,14 @@ type consolFake struct {
 	// distillJunk answers garbage, forcing the fallback path.
 	// distillSummary overrides the distilled summary (defaults to the
 	// note summary) so tests can tell distilled from fallback entries.
-	distillCalls   int
-	distillJunk    bool
-	distillLong    bool   // answers an over-long summary (validation failure)
-	distillSummary string // distilled summary override
+	// distillLong answers an over-long summary (validation failure).
+	// distillFakeIDOnce cites an unknown event ID in the FIRST
+	// distillation call and a valid ID after: the repair scenario.
+	distillCalls      int
+	distillJunk       bool
+	distillLong       bool
+	distillSummary    string
+	distillFakeIDOnce bool
 }
 
 const (
@@ -126,6 +133,9 @@ func (f *consolFake) Complete(ctx context.Context, system, user string) (*llm.Re
 			prov := []string{}
 			if len(events) > 0 {
 				prov = append(prov, events[0])
+			}
+			if f.distillFakeIDOnce && f.distillCalls == 1 {
+				prov = []string{"evt_does_not_exist_123"}
 			}
 			b, _ := json.Marshal(struct {
 				Summary    string   `json:"summary"`
@@ -178,6 +188,8 @@ func (f *consolFake) Complete(ctx context.Context, system, user string) (*llm.Re
 		switch {
 		case f.junkAfterN > 0 && f.consCalls > f.junkAfterN:
 			content = "definitely not json"
+		case f.provFakeIDOnce && f.consCalls == 1:
+			content = `{"summary":"x","provenance":["evt_does_not_exist_123"]}`
 		case f.provMode == provFakeID:
 			content = `{"summary":"x","provenance":["evt_does_not_exist_123"]}`
 		case f.provMode == provMemID:
@@ -794,7 +806,7 @@ func TestConsolidationProvenanceOutsideWindowRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no consolidation error record: %v", err)
 	}
-	if !strings.Contains(string(errData), "not an event in the current window") {
+	if !strings.Contains(string(errData), "outside the allowed window") {
 		t.Fatalf("error record content: %s", errData)
 	}
 }

@@ -87,7 +87,11 @@ type GoalEventPayload struct {
 	StateSeq   int64           `json:"state_seq"`
 	Needed     int             `json:"needed,omitempty"`
 	HoldEvents int             `json:"hold_events,omitempty"`
-	Causation  Causation       `json:"causation,omitempty"`
+	// Operator marks the goal_reached of an operator intervention that
+	// set the goal key directly (an intervention reaches the goal at
+	// once); the end reason then says it was set by the operator.
+	Operator  bool      `json:"operator,omitempty"`
+	Causation Causation `json:"causation,omitempty"`
 }
 
 // Decode helpers. They enforce the versioned-schema rule: an

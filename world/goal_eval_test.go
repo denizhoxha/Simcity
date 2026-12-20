@@ -76,70 +76,95 @@ func TestGoalSimpleReachedAndNotReached(t *testing.T) {
 	}
 }
 
-// n-1 endorsements do not end, n do; an endorsement for another value
-// does not count; withdrawal works.
+// Endorsement counting under the one-step rule: a withdrawal, a switch
+// to another value and a re-endorsement; only current endorsements of
+// the same allowed value count.
 func TestGoalEndorsementCounting(t *testing.T) {
 	in := goalInputOf(func(g *types.GoalInput) {
 		g.OneOf = []json.RawMessage{json.RawMessage(`"province"`), json.RawMessage(`"all-at-once"`)}
-	}, "3")
+	}, "2")
 	hub, _ := bootstrapWithGoal(t, in, "Ada", "Bo", "Cy")
 
-	writeState(t, hub, "Ada", "decision", `"province"`)
-	writeState(t, hub, "Bo", types.EndorsementKey("decision", "Bo"), `"province"`)
-	if p := hub.GoalProgress(); p.Held || len(p.Endorsers) != 1 {
-		t.Fatalf("after 1 of 3 endorsements: %+v", p)
+	endorse := func(agent, value string) {
+		writeState(t, hub, agent, types.EndorsementKey("decision", agent), value)
 	}
-	// Bo endorses a DIFFERENT allowed value: does not count for
-	// "province" and flips nothing.
-	writeState(t, hub, "Bo", types.EndorsementKey("decision", "Bo"), `"all-at-once"`)
-	if p := hub.GoalProgress(); p.Held || len(p.Endorsers) != 0 {
+	endorse("Bo", `"province"`)
+	if p := hub.GoalProgress(); p.Held || p.Best != 1 {
+		t.Fatalf("after 1 of 2 endorsements: %+v", p)
+	}
+	// Bo endorses a DIFFERENT allowed value: "province" loses its only
+	// endorser; the new value is visible in the tally.
+	endorse("Bo", `"all-at-once"`)
+	p := hub.GoalProgress()
+	if p.Held || p.Best != 1 || len(p.Tally) != 1 || string(p.Tally[0].Value) != `"all-at-once"` {
 		t.Fatalf("endorsement for another value counted: %+v", p)
 	}
-	// Withdrawal: null.
-	writeState(t, hub, "Bo", types.EndorsementKey("decision", "Bo"), `null`)
-	writeState(t, hub, "Bo", types.EndorsementKey("decision", "Bo"), `"province"`)
-	writeState(t, hub, "Cy", types.EndorsementKey("decision", "Cy"), `"province"`)
-	// n-1 = 2: Ada wrote the value (not an endorsement), Bo + Cy endorse.
-	if p := hub.GoalProgress(); p.Held {
-		t.Fatalf("2 of 3 endorsements reached the goal: %+v", p)
+	// Withdrawal: null counts as nothing.
+	endorse("Bo", `null`)
+	if p := hub.GoalProgress(); p.Held || p.Best != 0 || len(p.Tally) != 0 {
+		t.Fatalf("withdrawal still counted: %+v", p)
 	}
-	writeState(t, hub, "Ada", types.EndorsementKey("decision", "Ada"), `"province"`)
-	p := hub.GoalProgress()
+	// Back to "province", and Cy joins: the quorum of 2 is reached.
+	endorse("Bo", `"province"`)
+	endorse("Cy", `"province"`)
+	p = hub.GoalProgress()
 	if !p.Reached {
-		t.Fatalf("3 of 3 endorsements did not reach: %+v", p)
+		t.Fatalf("2 of 2 endorsements did not reach: %+v", p)
 	}
-	if p.EndReason != `goal: decision = "province" endorsed by 3` {
+	if p.EndReason != `goal: decision = "province" endorsed by 2` {
 		t.Fatalf("end reason = %q", p.EndReason)
 	}
 }
 
-// A goal-key change invalidates earlier endorsements for the old value;
-// nothing is deleted.
-func TestGoalChangeInvalidatesEndorsements(t *testing.T) {
+// An agent that writes the goal key directly is treated as endorsing
+// that value: the write lands on its own endorsement key, the goal key
+// stays unset, no validation retry is spent, and a value the goal does
+// not allow is rejected.
+func TestGoalKeyWriteCountsAsEndorsement(t *testing.T) {
 	in := goalInputOf(func(g *types.GoalInput) {
 		g.OneOf = []json.RawMessage{json.RawMessage(`"a"`), json.RawMessage(`"b"`)}
 	}, "2")
 	hub, _ := bootstrapWithGoal(t, in, "Ada", "Bo", "Cy")
 
-	writeState(t, hub, "Ada", "decision", `"a"`)
-	writeState(t, hub, "Bo", types.EndorsementKey("decision", "Bo"), `"a"`)
-	if p := hub.GoalProgress(); p.Held {
-		t.Fatalf("1 of 2 reached early: %+v", p)
+	if err := hub.ValidateAction("Ada", changeStateAction("Ada", "decision", `"a"`)); err != nil {
+		t.Fatalf("goal key write rejected: %v", err)
 	}
-	// Cy flips the goal key to "b": Bo's endorsement for "a" stops
-	// counting (it is not deleted — the state key remains).
-	writeState(t, hub, "Cy", "decision", `"b"`)
+	if _, err := applyDecisionState(t, hub, "Ada", "decision", `"a"`); err != nil {
+		t.Fatalf("goal key write apply: %v", err)
+	}
+	// The applied write shows in the tally; the goal key itself was not
+	// changed.
 	p := hub.GoalProgress()
-	if p.Held || len(p.Endorsers) != 0 {
-		t.Fatalf("stale endorsement counted after the key change: %+v", p)
+	if len(p.Tally) != 1 || string(p.Tally[0].Value) != `"a"` || len(p.Tally[0].Endorsers) != 1 || p.Tally[0].Endorsers[0] != "Ada" {
+		t.Fatalf("tally after the redirected write = %+v", p)
 	}
-	if _, ok := hub.StateSnapshot()[types.EndorsementKey("decision", "Bo")]; !ok {
-		t.Fatal("endorsement was deleted instead of just invalidated")
+	if _, ok := hub.StateSnapshot()["decision"]; ok {
+		t.Fatal("the goal key changed from an agent write")
 	}
-	writeState(t, hub, "Bo", types.EndorsementKey("decision", "Bo"), `"b"`)
-	writeState(t, hub, "Cy", types.EndorsementKey("decision", "Cy"), `"b"`)
-	if p := hub.GoalProgress(); !p.Reached {
-		t.Fatalf("re-endorsement for the new value did not reach: %+v", p)
+	// The committed event shows the endorsement key that was applied.
+	evs, _ := hub.Observer().AllStateEvents(context.Background())
+	if len(evs) == 0 {
+		t.Fatal("no state event from the redirected write")
+	}
+	pl, derr := types.DecodeStateChange(evs[len(evs)-1].Payload)
+	if derr != nil || pl.Key != types.EndorsementKey("decision", "Ada") {
+		t.Fatalf("applied event key = %+v (%v), want the endorsement key", pl, derr)
+	}
+	if n := hub.Metrics().Snapshot().ValidationRetries; n != 0 {
+		t.Fatalf("validation retries = %d, want 0 (the redirect is not a validation failure)", n)
+	}
+	// A direct write of a value the goal does not allow is rejected,
+	// centrally and before any application.
+	before := stateEventCount(t, hub)
+	err := hub.ValidateAction("Bo", changeStateAction("Bo", "decision", `"nonsense"`))
+	if err == nil || !strings.Contains(err.Error(), "goal allows") {
+		t.Fatalf("disallowed goal key write accepted: %v", err)
+	}
+	if _, aerr := applyDecisionState(t, hub, "Bo", "decision", `"nonsense"`); aerr == nil {
+		t.Fatal("disallowed goal key write applied")
+	}
+	if n := stateEventCount(t, hub); n != before {
+		t.Fatalf("state events %d -> %d: rejected write was partially applied", before, n)
 	}
 }
 
@@ -287,9 +312,10 @@ func TestGoalFailedAgentEndorsementCounts(t *testing.T) {
 	if err := hub.TransitionAgent(context.Background(), "Bo", types.AgentFailed, "test"); err != nil {
 		t.Fatal(err)
 	}
-	writeState(t, hub, "Ada", "decision", `"x"`)
 	writeState(t, hub, "Bo", types.EndorsementKey("decision", "Bo"), `"x"`)
-	writeState(t, hub, "Ada", types.EndorsementKey("decision", "Ada"), `"x"`)
+	// Ada's direct write of the goal key is applied as her endorsement:
+	// with it the quorum of 2 is reached even though Bo is FAILED.
+	writeState(t, hub, "Ada", "decision", `"x"`)
 	if p := hub.GoalProgress(); !p.Reached {
 		t.Fatalf("FAILED agent's endorsement did not count: %+v", p)
 	}

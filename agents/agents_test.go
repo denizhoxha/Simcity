@@ -163,7 +163,7 @@ func readDecisionRecords(t *testing.T, dir, sessionID, agent string) []types.Dec
 
 // Autonomous conversation — agents initiate and continue with NO world
 // tick and no central scheduler.
-func TestT9AutonomousConversation(t *testing.T) {
+func TestAutonomousConversation(t *testing.T) {
 	dir := t.TempDir()
 	ada := llm.NewScripted(llm.Config{Model: "test"},
 		llm.ScriptedResponse{Content: sayAction("The billing service is melting — rebuild or patch?")},
@@ -244,7 +244,7 @@ func TestConsecutiveCyclesWithoutExternalEvents(t *testing.T) {
 }
 
 // T10a: timed sleep is agent-controlled and wakes on its deadline.
-func TestT10SuspensionTimerWake(t *testing.T) {
+func TestSuspensionTimerWake(t *testing.T) {
 	dir := t.TempDir()
 	ada := llm.NewScripted(llm.Config{},
 		llm.ScriptedResponse{Content: waitAction(300)}, // 300ms
@@ -267,7 +267,7 @@ func TestT10SuspensionTimerWake(t *testing.T) {
 
 // T10b: relevant events wake suspended agents early. An intervention
 // (external injection) wakes the sleeping agent before its deadline.
-func TestT10SuspensionEarlyWakeByEvent(t *testing.T) {
+func TestSuspensionEarlyWakeByEvent(t *testing.T) {
 	dir := t.TempDir()
 	ada := llm.NewScripted(llm.Config{},
 		llm.ScriptedResponse{MatchOn: "wake up Ada now", Content: stopAction()},
@@ -322,7 +322,7 @@ func TestT10SuspensionEarlyWakeByEvent(t *testing.T) {
 // Malformed LLM output is rejected safely: bounded
 // repair, then the safe path (wait + durable error record). Invalid
 // actions are never partially applied.
-func TestT11MalformedLLMResponse(t *testing.T) {
+func TestMalformedLLMResponse(t *testing.T) {
 	dir := t.TempDir()
 	ada := llm.NewScripted(llm.Config{},
 		llm.ScriptedResponse{Content: "I feel like rebuilding everything, honestly."},
@@ -395,10 +395,10 @@ func TestT11MalformedLLMResponse(t *testing.T) {
 	}
 }
 
-// TestT11bFallbackWaitSelfWakes: a single malformed response must not
+// TestFallbackWaitSelfWakes: a single malformed response must not
 // strand the agent — the fallback wait self-wakes and the next valid
 // answer is used on the following cycle.
-func TestT11bFallbackWaitSelfWakes(t *testing.T) {
+func TestFallbackWaitSelfWakes(t *testing.T) {
 	dir := t.TempDir()
 	ada := llm.NewScripted(llm.Config{},
 		llm.ScriptedResponse{Content: "not even an action"},
@@ -438,7 +438,7 @@ func TestT11bFallbackWaitSelfWakes(t *testing.T) {
 
 // LLM outage — bounded retries, then a terminal FAILED agent; the rest
 // of the session continues (recoverable execution).
-func TestT12LLMOutageBoundedRetry(t *testing.T) {
+func TestLLMOutageBoundedRetry(t *testing.T) {
 	dir := t.TempDir()
 	outage := llm.WrapRetryable(errors.New("connection refused"))
 	ada := llm.NewScripted(llm.Config{},
@@ -491,7 +491,7 @@ func TestT12LLMOutageBoundedRetry(t *testing.T) {
 
 // Session reconstruction — a crash mid-lifecycle is recovered from
 // durable progress; the applied action is not repeated.
-func TestT13CrashAndSessionReconstruction(t *testing.T) {
+func TestCrashAndSessionReconstruction(t *testing.T) {
 	dir := t.TempDir()
 	ada1 := llm.NewScripted(llm.Config{},
 		llm.ScriptedResponse{Content: sayAction("first message")},
@@ -624,7 +624,7 @@ func TestGracefulShutdownAndResume(t *testing.T) {
 }
 
 // Budget exhaustion — the safety cap is enforced, not advisory.
-func TestT14BudgetExhaustion(t *testing.T) {
+func TestBudgetExhaustion(t *testing.T) {
 	dir := t.TempDir()
 	ada := llm.NewScripted(llm.Config{},
 		llm.ScriptedResponse{Content: sayAction("ada-1")},
@@ -677,7 +677,7 @@ func TestT14BudgetExhaustion(t *testing.T) {
 // Private-message isolation at the agent level: only the recipient
 // ever sees whisper content; prompts never leak it; the public log carries
 // the stub only; the observer index and whisper graph are observer-only.
-func TestT8PrivateMessageIsolation(t *testing.T) {
+func TestPrivateMessageIsolation(t *testing.T) {
 	dir := t.TempDir()
 	whisper := "whisper-text-742"
 	ada := llm.NewScripted(llm.Config{},

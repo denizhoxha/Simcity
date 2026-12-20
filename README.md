@@ -98,12 +98,16 @@ message length drives recall more than any weight.
 session caps; all default to 0 (unlimited). When a call cap is set, part of
 it is reserved for the session-end pass: one call per agent, two with
 carryover on (the default), never more than a quarter of the cap. The startup log states
-the reserve and what remains for decision calls. End-pass calls make one
-attempt each; an invalid answer is counted, not retried. Agents the reserve
+the reserve and what remains for decision calls. Each end-pass step makes one attempt,
+plus one repair attempt when the answer cites an event outside the allowed window or
+exceeds the summary length cap; the repair message names the problem concretely and the
+repair uses the reserve if any is left, else the regular budget, else the step counts as
+failed. Agents the reserve
 cannot serve are counted as skipped. A session that ends on the token, cost
 or wall-clock cap gets no end pass. Every outcome is visible in
 `metrics.json` (`end_pass_ran`, `end_pass_nothing_to_do`,
-`end_pass_skipped_budget`, `end_pass_failed`, `end_pass_timeout`).
+`end_pass_skipped_budget`, `end_pass_failed`, `end_pass_timeout`,
+`end_pass_repaired`).
 
 An **offline recall probe** (observer-run, not part of a session) scores how
 much relevant private history a prompt actually retains, before and after the
@@ -158,15 +162,16 @@ wins (a cap-first end reports the goal status in its reason).
 ./corridor -topic "..." -goal-file goal.json   # one_of / exists, endorsements, hold, closing turns
 ```
 
-A goal holds when the goal key has an allowed value (`equals`, `one_of` or
-`exists`) and enough agents have endorsed that same value by writing the
-reserved key `<goal key>/endorse/<your name>` (`-goal-endorsements
-N|all|majority`, default `majority`; `1` keeps the simple form where one
-write ends the session). Endorsing is an ordinary `change_state` — there is
-no new verb — an agent writes only its own endorsement key, and an
-endorsement for a superseded value stops counting. When the goal holds,
-each agent gets one closing turn, then the session ends with a reason like
-goal: decision = "province" endorsed by 4.
+A goal is decided by signatures alone. Each agent endorses an outcome by
+writing the reserved key `<goal key>/endorse/<your name>` with a value the
+goal allows (`equals`, `one_of` or `exists`; `-goal-endorsements
+N|all|majority`, default `majority`); an agent that writes the goal key
+directly is treated as endorsing it. When the configured number of agents
+endorse the same value, the world writes the goal key itself and the
+session ends — after one closing turn per agent — with a reason like
+goal: decision = "province" endorsed by 4. `1` keeps the simple form where
+one write ends the session, and an operator intervention that sets the goal
+key reaches the goal at once ("set by operator").
 
 ## Personas
 

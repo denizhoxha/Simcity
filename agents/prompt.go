@@ -213,20 +213,32 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		cond := goalConditionSentence(g)
 		if g.Endorsements > 1 {
 			cond += fmt.Sprintf(" and %d participants have endorsed the same value by setting `%s/endorse/<your name>`", g.Endorsements, g.Key)
-		}
-		cond += "."
-		head.WriteString(labelLine(types.OriginRatified, "- "+cond) + "\n")
-		progLine := ""
-		if len(prog.Value) == 0 {
-			progLine = fmt.Sprintf("Current: %s has no value yet (0 of %d endorsed).", g.Key, g.Endorsements)
-		} else {
-			who := "nobody"
-			if len(prog.Endorsers) > 0 {
-				who = strings.Join(prog.Endorsers, ", ")
+			cond += ". Setting your own endorsement key is how you support an outcome."
+			head.WriteString(labelLine(types.OriginRatified, "- "+cond) + "\n")
+			tallyLine := "no endorsements yet"
+			if len(prog.Tally) > 0 {
+				parts := make([]string, 0, len(prog.Tally))
+				for _, t := range prog.Tally {
+					parts = append(parts, fmt.Sprintf("%s: %s (%d of %d)", string(t.Value), strings.Join(t.Endorsers, ", "), len(t.Endorsers), g.Endorsements))
+				}
+				tallyLine = strings.Join(parts, "; ")
 			}
-			progLine = fmt.Sprintf("Current: %s = %s; endorsed by %s (%d of %d).", g.Key, string(prog.Value), who, len(prog.Endorsers), g.Endorsements)
+			head.WriteString(labelLine(types.OriginRatified, "- Tally: "+tallyLine+".") + "\n")
+		} else {
+			cond += "."
+			head.WriteString(labelLine(types.OriginRatified, "- "+cond) + "\n")
+			progLine := ""
+			if len(prog.Value) == 0 {
+				progLine = fmt.Sprintf("Current: %s has no value yet (0 of %d endorsed).", g.Key, g.Endorsements)
+			} else {
+				who := "nobody"
+				if len(prog.Endorsers) > 0 {
+					who = strings.Join(prog.Endorsers, ", ")
+				}
+				progLine = fmt.Sprintf("Current: %s = %s; endorsed by %s (%d of %d).", g.Key, string(prog.Value), who, len(prog.Endorsers), g.Endorsements)
+			}
+			head.WriteString(labelLine(types.OriginRatified, "- "+progLine) + "\n")
 		}
-		head.WriteString(labelLine(types.OriginRatified, "- "+progLine) + "\n")
 		head.WriteByte('\n')
 	}
 

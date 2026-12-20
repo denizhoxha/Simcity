@@ -20,16 +20,20 @@ var errAgentDone = errors.New("agents: agent cycle finished")
 
 // Agent is one runner goroutine's state: wake -> read -> decide -> act.
 type Agent struct {
-	id                  string
-	persona             *types.Persona
-	hub                 *world.Hub
-	q                   queue.Queue
-	aq                  queue.AgentQueue
-	backend             llm.Backend
-	cfg                 *RunnerConfig
-	runner              *Runner
-	state               types.AgentState
-	sleepUntil          time.Time
+	id         string
+	persona    *types.Persona
+	hub        *world.Hub
+	q          queue.Queue
+	aq         queue.AgentQueue
+	backend    llm.Backend
+	cfg        *RunnerConfig
+	runner     *Runner
+	state      types.AgentState
+	sleepUntil time.Time
+	// wakeAfter is the in-memory delayed self-wake after a fallback:
+	// the agent waits out this deadline unless a real event wakes it
+	// at once. Never persisted: recovery simply re-enters the loop.
+	wakeAfter           time.Time
 	consecutiveFailures int
 	// closingSkipped marks the current cycle as a closing turn the
 	// budget refused, so the runner counts it as
@@ -337,12 +341,23 @@ func (a *Agent) fallbackWait(ctx context.Context, ranges []types.CursorRange, at
 		a.markFailed(ctx, fmt.Errorf("validation repair exhausted %d times consecutively", a.consecutiveFailures))
 		return nil
 	}
-	// Liveness: the fallback IS a wait, and a wait must leave a wake path.
-	// Without the self-wake an agent that falls back while no further event
-	// is ever committed sleeps forever — and when every agent is in that
-	// state the session deadlocks. The bounded consecutive-failure count
-	// then does its job and terminates the agent instead.
-	a.q.Mark(queue.WakeSignal{AgentID: a.id, Reason: queue.ReasonSelf})
+	// Liveness with a soft cost: the fallback IS a wait, and a wait must
+	// leave a wake path — but waking at once with nothing new to read
+	// tends to repeat the same failure, spend the repair attempts again
+	// and reach the failure bound within seconds. The self-wake is
+	// therefore delayed by a backoff that doubles per consecutive
+	// fallback, starting at the configured retry backoff and capped;
+	// any real event still wakes the agent at once. The session still
+	// cannot hang: when every agent is in fallback, each wakes after
+	// its delay and either recovers or reaches the failure bound.
+	delay := a.cfg.RetryBackoff
+	for i := 1; i < a.consecutiveFailures && delay < a.cfg.FallbackBackoffCap; i++ {
+		delay *= 2
+	}
+	if delay > a.cfg.FallbackBackoffCap {
+		delay = a.cfg.FallbackBackoffCap
+	}
+	a.wakeAfter = time.Now().Add(delay)
 	return nil
 }
 

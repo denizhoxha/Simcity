@@ -52,6 +52,7 @@ type Metrics struct {
 	endPassSkippedBudget int
 	endPassFailed        int
 	endPassTimeout       int
+	endPassRepaired      int
 
 	// Carryover path counters: which path produced each
 	// session-end carryover entry, and how many entries a prompt render
@@ -117,6 +118,10 @@ type MetricsSnapshot struct {
 	EndPassSkippedBudget int `json:"end_pass_skipped_budget"`
 	EndPassFailed        int `json:"end_pass_failed"`
 	EndPassTimeout       int `json:"end_pass_timeout"`
+	// EndPassRepaired counts end-pass steps whose invalid answer was
+	// repaired by the one repair attempt; end_pass_failed keeps counting
+	// steps that failed after the repair.
+	EndPassRepaired int `json:"end_pass_repaired"`
 	// Carryover paths: additive to the metrics schema.
 	CarryoverDistilled     int `json:"carryover_distilled"`
 	CarryoverFallback      int `json:"carryover_fallback"`
@@ -253,6 +258,14 @@ func (m *Metrics) recordEndPass(outcome string) {
 	case "timeout":
 		m.endPassTimeout++
 	}
+	m.mu.Unlock()
+}
+
+// recordEndPassRepaired counts one end-pass step rescued by the repair
+// attempt.
+func (m *Metrics) recordEndPassRepaired() {
+	m.mu.Lock()
+	m.endPassRepaired++
 	m.mu.Unlock()
 }
 
@@ -417,6 +430,7 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		EndPassSkippedBudget:     m.endPassSkippedBudget,
 		EndPassFailed:            m.endPassFailed,
 		EndPassTimeout:           m.endPassTimeout,
+		EndPassRepaired:          m.endPassRepaired,
 		CarryoverDistilled:       m.carryoverDistilled,
 		CarryoverFallback:        m.carryoverFallback,
 		CarryoverRenderOmitted:   m.carryoverRenderOmitted,
