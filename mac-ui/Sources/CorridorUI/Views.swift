@@ -1,0 +1,658 @@
+import SwiftUI
+import AppKit
+
+@main
+struct CorridorApp: App {
+    @StateObject private var store = Store()
+
+    init() {
+        // Needed when the binary is run outside an .app bundle.
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    var body: some Scene {
+        WindowGroup("Corridor") {
+            RootView()
+                .environmentObject(store)
+                .frame(minWidth: 980, minHeight: 620)
+                .onAppear {
+                    store.start()
+                    Task { await EngineManager.shared.refresh() }
+                    // Open full screen unless that was turned off in Settings.
+                    if UserDefaults.standard.object(forKey: "startFullScreen") as? Bool ?? true {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                            if let w = NSApp.windows.first(where: { $0.canBecomeMain }), !w.styleMask.contains(.fullScreen) {
+                                w.toggleFullScreen(nil)
+                            }
+                        }
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    store.stopAll()
+                }
+        }
+        Settings {
+            SettingsView().environmentObject(store)
+        }
+    }
+}
+
+struct RootView: View {
+    @EnvironmentObject var store: Store
+    @ObservedObject private var engine = EngineManager.shared
+    @State private var showNew = false
+    @State private var showCast = false
+    @State private var newCastPath = ""
+
+    var body: some View {
+        NavigationSplitView {
+            List(selection: Binding(get: { store.selectedID }, set: { store.select($0) })) {
+                Section("Sessions") {
+                    ForEach(store.sessions) { s in
+                        SessionRow(session: s, live: store.run(for: s.id)?.running ?? false)
+                            .tag(s.id)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+            }
+            .animation(.spring(response: 0.45, dampingFraction: 0.8), value: store.sessions.map(\.id))
+            .navigationSplitViewColumnWidth(min: 250, ideal: 290)
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 6) {
+                    EngineBadge()
+                    Button {
+                        showNew = true
+                    } label: {
+                        Label("New session", systemImage: "plus").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!store.engineExists)
+                    Button {
+                        showCast = true
+                    } label: {
+                        Label("New cast", systemImage: "theatermasks").frame(maxWidth: .infinity)
+                    }
+                }
+                .padding(10)
+            }
+        } detail: {
+            if !store.folderReady {
+                ContentUnavailableView("Waiting for folder access",
+                                       systemImage: "folder.badge.questionmark",
+                                       description: Text("macOS may be asking whether Corridor can read \(store.dataDir). Answer that prompt to continue."))
+            } else if let s = store.selected {
+                SessionDetail(session: s)
+            } else {
+                ContentUnavailableView("No session selected",
+                                       systemImage: "bubble.left.and.bubble.right",
+                                       description: Text("Pick a session on the left, or start a new one."))
+            }
+        }
+        .sheet(isPresented: $showNew) { NewSessionSheet(isPresented: $showNew, initialCast: newCastPath) }
+        .sheet(isPresented: $showCast) {
+            CastBuilderSheet(isPresented: $showCast) { path in
+                newCastPath = path
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { showNew = true }
+            }
+        }
+        .alert("Problem", isPresented: Binding(get: { store.lastError != nil }, set: { if !$0 { store.lastError = nil } })) {
+            Button("OK") { store.lastError = nil }
+        } message: { Text(store.lastError ?? "") }
+    }
+}
+
+struct StateBadge: View {
+    let state: String
+    let live: Bool
+    @State private var pulse = false
+    var body: some View {
+        let (label, color): (String, Color) = {
+            if live { return ("LIVE", .green) }
+            switch state {
+            case "COMPLETED": return ("DONE", .secondary)
+            case "RUNNING": return ("PAUSED", .orange)
+            default: return (state, .secondary)
+            }
+        }()
+        HStack(spacing: 4) {
+            if live {
+                Circle().fill(.green).frame(width: 6, height: 6)
+                    .scaleEffect(pulse ? 1.5 : 0.8).opacity(pulse ? 0.5 : 1)
+            }
+            Text(label).font(.caption2.weight(.semibold))
+        }
+        .padding(.horizontal, 6).padding(.vertical, 2)
+        .background(color.opacity(0.18), in: Capsule())
+        .foregroundStyle(color)
+        .onAppear { withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) { pulse = true } }
+    }
+}
+
+struct SessionRow: View {
+    let session: SessionInfo
+    let live: Bool
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(session.createdAt, format: .dateTime.day().month().hour().minute())
+                    .font(.subheadline.weight(.medium))
+                Spacer()
+                StateBadge(state: session.state, live: live)
+            }
+            Text(session.topic).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            Text("\(session.agents.count) agents" + (session.goalSummary.isEmpty ? "" : " · goal"))
+                .font(.caption2).foregroundStyle(.tertiary)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+struct SessionDetail: View {
+    @EnvironmentObject var store: Store
+    let session: SessionInfo
+    @State private var tab = 5
+
+    var body: some View {
+        let run = store.run(for: session.id)
+        let live = run?.running ?? false
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(session.id).font(.headline).lineLimit(1).truncationMode(.middle)
+                    StateBadge(state: session.state, live: live)
+                    Spacer()
+                    if live, let run {
+                        Button(role: .destructive) { store.stop(run) } label: { Label("Stop", systemImage: "stop.fill") }
+                            .help("Stops gracefully; the session can be resumed.")
+                    } else if session.state != "COMPLETED" {
+                        Button { store.resume(session) } label: { Label("Resume", systemImage: "play.fill") }
+                            .disabled(!store.engineExists)
+                    }
+                    Button { NSWorkspace.shared.open(URL(fileURLWithPath: session.path)) } label: {
+                        Label("Show files", systemImage: "folder")
+                    }
+                }
+                Text(session.topic).font(.callout).foregroundStyle(.secondary).lineLimit(3)
+                if !session.goalSummary.isEmpty {
+                    GoalBar(session: session)
+                }
+            }
+            .padding(12)
+            Divider()
+            TabView(selection: $tab) {
+                StageView(session: session).tabItem { Text("Stage") }.tag(5)
+                TranscriptView().tabItem { Text("Conversation") }.tag(0)
+                StateView(session: session).tabItem { Text("World state") }.tag(1)
+                AgentsView().tabItem { Text("Agents") }.tag(2)
+                MetricsView().tabItem { Text("Metrics") }.tag(3)
+                LogView(run: run).tabItem { Text("Engine log") }.tag(4)
+            }
+            .padding(8)
+        }
+    }
+}
+
+struct GoalBar: View {
+    @EnvironmentObject var store: Store
+    let session: SessionInfo
+    var body: some View {
+        let tally = store.goalTally
+        let reached = store.systemEvents.contains { $0.type == "goal_reached" }
+        HStack(spacing: 10) {
+            Image(systemName: reached ? "checkmark.seal.fill" : "target")
+                .foregroundStyle(reached ? .green : .accentColor)
+                .symbolEffect(.bounce, value: reached)
+            Text("Goal: \(session.goalSummary)").font(.callout)
+            ForEach(tally, id: \.value) { t in
+                Text("\(t.value): \(t.agents.count)\(session.goalNeeded > 1 ? " of \(session.goalNeeded)" : "")")
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.15), in: Capsule())
+                    .contentTransition(.numericText())
+                    .transition(.scale.combined(with: .opacity))
+                    .help(t.agents.joined(separator: ", "))
+            }
+            if reached { Text("reached").font(.caption.weight(.semibold)).foregroundStyle(.green).transition(.scale.combined(with: .opacity)) }
+            Spacer()
+        }
+        .animation(.spring(response: 0.4, dampingFraction: 0.7), value: tally.map { $0.agents.count })
+        .animation(.spring(response: 0.4, dampingFraction: 0.6), value: reached)
+    }
+}
+
+struct TranscriptView: View {
+    @EnvironmentObject var store: Store
+    @State private var showPrivate = false
+    @State private var follow = true
+
+    var merged: [Ev] {
+        var all = store.publicEvents + store.systemEvents
+        if showPrivate { all += store.privateEvents }
+        return all.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    var body: some View {
+        let events = merged
+        VStack(spacing: 6) {
+            HStack {
+                Toggle("Show private messages (observer view)", isOn: $showPrivate)
+                Toggle("Follow", isOn: $follow)
+                Spacer()
+                Text("\(store.publicEvents.filter { $0.type == "message" }.count) public · \(store.privateEvents.count) private")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .toggleStyle(.checkbox)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(events) { ev in
+                            EventRow(ev: ev).id(ev.id)
+                                .transition(.asymmetric(
+                                    insertion: .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottomLeading)),
+                                    removal: .opacity))
+                        }
+                        Color.clear.frame(height: 1).id("bottom")
+                    }
+                    .padding(.horizontal, 6)
+                    .animation(.spring(response: 0.5, dampingFraction: 0.8), value: events.count)
+                }
+                .onChange(of: events.count) {
+                    if follow { withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+                }
+                .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            if events.isEmpty {
+                Text("Nothing said yet.").foregroundStyle(.secondary).padding()
+            }
+        }
+    }
+}
+
+func agentColor(_ name: String) -> Color {
+    let palette: [Color] = [.blue, .purple, .teal, .orange, .pink, .indigo, .brown, .mint, .cyan, .red]
+    var h = 5381
+    for u in name.unicodeScalars { h = (h &* 33) &+ Int(u.value) }
+    return palette[abs(h) % palette.count]
+}
+
+struct EventRow: View {
+    let ev: Ev
+    var body: some View {
+        switch ev.type {
+        case "message":
+            bubble(title: ev.actor, text: ev.text, tint: agentColor(ev.actor), isPrivate: false)
+        case "private_whisper", "private_note":
+            let recipient = ev.stream.replacingOccurrences(of: "private:", with: "")
+            bubble(title: "\(ev.actor) → \(recipient)  (\(ev.type == "private_note" ? "note" : "whisper"))",
+                   text: ev.text, tint: .gray, isPrivate: true)
+        case "private_whisper_stub", "private_note_stub":
+            Label("\(ev.actor) \(ev.payload["stub"] as? String ?? "passes a private message")", systemImage: "lock")
+                .font(.caption).foregroundStyle(.secondary)
+        case "goal_reached":
+            banner("Goal reached: \(ev.payload["key"] as? String ?? "") = \(compactJSON(ev.payload["value"]))", color: .green)
+        case "lifecycle":
+            banner("Session \(ev.payload["to"] as? String ?? ""): \(ev.payload["reason"] as? String ?? "")", color: .secondary)
+        default:
+            banner("\(ev.type) \(compactJSON(ev.payload))", color: .secondary)
+        }
+    }
+
+    func bubble(title: String, text: String, tint: Color, isPrivate: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                AvatarView(name: ev.actor, size: 22)
+                if isPrivate { Image(systemName: "lock.fill").font(.caption2) }
+                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(tint)
+                Text(ev.createdAt, format: .dateTime.hour().minute().second())
+                    .font(.caption2).foregroundStyle(.tertiary)
+            }
+            Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(9)
+        .background(tint.opacity(isPrivate ? 0.10 : 0.07), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 2).fill(tint).frame(width: 3)
+        }
+    }
+
+    func banner(_ text: String, color: Color) -> some View {
+        Text(text).font(.caption.weight(.medium)).foregroundStyle(color)
+            .frame(maxWidth: .infinity).padding(.vertical, 4)
+    }
+}
+
+struct StateView: View {
+    @EnvironmentObject var store: Store
+    let session: SessionInfo
+    var body: some View {
+        if store.stateEntries.isEmpty {
+            ContentUnavailableView("No world state yet", systemImage: "tray",
+                                   description: Text("Agents change it with change_state."))
+        } else {
+            List {
+                Section("Current values") {
+                    ForEach(store.stateEntries) { e in
+                        HStack {
+                            Text(e.key).font(.body.monospaced())
+                            Spacer()
+                            Text(e.value).font(.body.monospaced().weight(.semibold))
+                            Text("by \(e.writer)").font(.caption).foregroundStyle(.secondary).frame(width: 170, alignment: .trailing)
+                        }
+                    }
+                }
+                Section("History") {
+                    ForEach(store.stateEvents.reversed()) { ev in
+                        HStack {
+                            Text("#\(ev.seq)").font(.caption.monospaced()).foregroundStyle(.secondary).frame(width: 36, alignment: .leading)
+                            Text(ev.actor).frame(width: 170, alignment: .leading)
+                            Text("\(ev.payload["key"] as? String ?? "") = \(compactJSON(ev.payload["value"]))").font(.callout.monospaced())
+                            Spacer()
+                            Text(ev.createdAt, format: .dateTime.hour().minute().second()).font(.caption).foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct AgentsView: View {
+    @EnvironmentObject var store: Store
+    @State private var probeRun: EngineRun?
+    @State private var probeTokens = 0
+    @State private var probeLLM = false
+    var body: some View {
+        VStack(spacing: 6) {
+        HStack {
+            Text("Recall probe:").font(.caption).foregroundStyle(.secondary)
+            Stepper("budget \(probeTokens == 0 ? "as recorded" : "\(probeTokens) tokens")", value: $probeTokens, in: 0...64_000, step: 4_000).font(.caption)
+            Toggle("also ask the model", isOn: $probeLLM).font(.caption)
+            Spacer()
+        }
+        List {
+            HStack {
+                Text("Agent").frame(maxWidth: .infinity, alignment: .leading)
+                Text("State").frame(width: 90, alignment: .leading)
+                Text("Said").frame(width: 60, alignment: .trailing)
+                Text("Whispers out").frame(width: 100, alignment: .trailing)
+                Text("Whispers in").frame(width: 100, alignment: .trailing)
+                Text("Notes").frame(width: 60, alignment: .trailing)
+                Text("").frame(width: 58)
+            }
+            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            ForEach(store.agentRows) { a in
+                HStack {
+                    HStack(spacing: 7) {
+                        AvatarView(name: a.name, size: 26)
+                        Text(a.name)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    Text(a.state).font(.caption).frame(width: 90, alignment: .leading)
+                    Text("\(a.messages)").frame(width: 60, alignment: .trailing)
+                    Text("\(a.whispersSent)").frame(width: 100, alignment: .trailing)
+                    Text("\(a.whispersReceived)").frame(width: 100, alignment: .trailing)
+                    Text("\(a.notes)").frame(width: 60, alignment: .trailing)
+                    Button("Probe") {
+                        if let s = store.selected { probeRun = store.probe(s, agent: a.name, totalTokens: probeTokens, llm: probeLLM) }
+                    }
+                    .controlSize(.small).disabled(!store.engineExists)
+                    .help("Measures how much of this agent's history its prompt still contains")
+                }
+                .monospacedDigit()
+            }
+        }
+        }
+        .sheet(item: $probeRun) { run in
+            VStack(alignment: .leading) {
+                Text("Recall probe").font(.headline)
+                LogBody(run: run)
+                HStack { Spacer(); Button("Close") { probeRun = nil }.keyboardShortcut(.defaultAction) }
+            }
+            .padding(14).frame(width: 640, height: 480)
+        }
+    }
+}
+
+struct MetricsView: View {
+    @EnvironmentObject var store: Store
+    @State private var filter = ""
+    var body: some View {
+        if store.metrics.isEmpty {
+            ContentUnavailableView("No metrics yet", systemImage: "chart.bar",
+                                   description: Text("The engine writes them when the session ends."))
+        } else {
+            VStack {
+                TextField("Filter", text: $filter).textFieldStyle(.roundedBorder).frame(maxWidth: 260)
+                List(store.metrics.filter { filter.isEmpty || $0.0.localizedCaseInsensitiveContains(filter) }, id: \.0) { m in
+                    HStack {
+                        Text(m.0).font(.callout.monospaced())
+                        Spacer()
+                        Text(m.1).font(.callout.monospaced().weight(.semibold)).lineLimit(2).textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct LogView: View {
+    let run: EngineRun?
+    var body: some View {
+        if let run {
+            LogBody(run: run)
+        } else {
+            ContentUnavailableView("No log", systemImage: "terminal",
+                                   description: Text("Only sessions started or resumed from this app have a log here."))
+        }
+    }
+}
+
+struct LogBody: View {
+    @ObservedObject var run: EngineRun
+    var body: some View {
+        ScrollView {
+            Text(run.log).font(.caption.monospaced()).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(6)
+        }
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+struct NewSessionSheet: View {
+    @EnvironmentObject var store: Store
+    @Binding var isPresented: Bool
+    var initialCast: String = ""
+    @State private var form = NewSessionForm()
+    @State private var agents: [String] = []
+    @State private var casts: [CastFolder] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("New session").font(.title2.weight(.semibold)).padding([.top, .horizontal], 16)
+            Form {
+                Section("Cast") {
+                    Picker("Personas", selection: $form.castPath) {
+                        ForEach(casts) { c in Text(c.name).tag(c.path) }
+                    }
+                    .onChange(of: form.castPath) { loadCast() }
+                }
+                Section("Topic") {
+                    TextEditor(text: $form.topic).frame(height: 90).font(.callout)
+                }
+                Section("Agents (\(form.selectedAgents.count) of \(agents.count))") {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), alignment: .leading)], alignment: .leading) {
+                        ForEach(agents, id: \.self) { a in
+                            Toggle(a, isOn: Binding(
+                                get: { form.selectedAgents.contains(a) },
+                                set: { on in if on { form.selectedAgents.insert(a) } else { form.selectedAgents.remove(a) } }))
+                        }
+                    }
+                    if agents.isEmpty { Text("No persona folders found in \(form.castPath)").foregroundStyle(.secondary) }
+                }
+                Section("Limits") {
+                    Stepper("Max model calls: \(form.maxCalls == 0 ? "unlimited" : String(form.maxCalls))", value: $form.maxCalls, in: 0...2000, step: 10)
+                    Stepper("Max duration: \(form.maxWallClockMin == 0 ? "unlimited" : "\(form.maxWallClockMin) min")", value: $form.maxWallClockMin, in: 0...600, step: 5)
+                    if form.maxCalls == 0 && form.maxWallClockMin == 0 && !form.useGoal {
+                        Label("No limit and no goal: the session runs until you stop it.", systemImage: "infinity")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                }
+                Section("Goal") {
+                    Toggle("End the session when a decision is reached", isOn: $form.useGoal)
+                    if form.useGoal {
+                        TextField("State key", text: $form.goalKey)
+                        TextField("Allowed values (comma-separated)", text: $form.goalValues)
+                        Picker("Endorsements needed", selection: $form.goalEndorsements) {
+                            Text("Majority").tag("majority")
+                            Text("All").tag("all")
+                            Text("One (no endorsements)").tag("1")
+                            Text("A fixed number").tag("n")
+                        }
+                        if form.goalEndorsements == "n" {
+                            Stepper("Number of endorsements: \(form.goalEndorsementCount)", value: $form.goalEndorsementCount, in: 1...max(1, form.selectedAgents.count))
+                        }
+                        Toggle("Everyone gets one closing turn", isOn: $form.goalClosingTurn)
+                        Toggle("Agents can see the goal", isOn: $form.goalVisible)
+                        Stepper("Must hold for \(form.goalHoldEvents) further events", value: $form.goalHoldEvents, in: 0...20)
+                    }
+                }
+                Section("Options") {
+                    Toggle("Private notes and whispers", isOn: $form.privateChannel)
+                    Toggle("Carry memory over to later sessions", isOn: $form.carryover)
+                    HStack {
+                        Text("Temperature: \(form.temperature, specifier: "%.1f")")
+                        Slider(value: $form.temperature, in: 0...1.5, step: 0.1)
+                    }
+                }
+                Section("Model for this session") {
+                    TextField("Endpoint URL", text: $form.llmURL, prompt: Text(store.llmURL))
+                    TextField("Model name", text: $form.llmModel, prompt: Text(store.llmModel))
+                    TextField("Environment variable holding the API key", text: $form.llmKeyEnv, prompt: Text(store.llmKeyEnv.isEmpty ? "none" : store.llmKeyEnv))
+                    Toggle("Skip the endpoint check at start", isOn: $form.skipLLMCheck)
+                }
+                Section("Advanced") {
+                    Stepper("Max tokens: \(form.maxTokens == 0 ? "unlimited" : String(form.maxTokens))", value: $form.maxTokens, in: 0...50_000_000, step: 50_000)
+                    HStack {
+                        Text("Max cost (USD): \(form.maxCostUSD == 0 ? "unlimited" : String(format: "%.2f", form.maxCostUSD))")
+                        Slider(value: $form.maxCostUSD, in: 0...50, step: 0.5)
+                    }
+                    Picker("When two agents change the same state key", selection: $form.conflictPolicy) {
+                        Text("Last writer wins").tag("lww")
+                        Text("Reject the later write").tag("reject")
+                    }
+                    Stepper("Repair attempts on invalid model output: \(form.maxRepair)", value: $form.maxRepair, in: 0...10)
+                    Stepper("Start summarising when overflow exceeds: \(form.consolidateAbove == 0 ? "default (1500 tokens)" : "\(form.consolidateAbove) tokens")", value: $form.consolidateAbove, in: 0...20_000, step: 100)
+                    LabeledContent("Rooms", value: "not in the engine yet").foregroundStyle(.secondary)
+                }
+            }
+            .formStyle(.grouped)
+            HStack {
+                Spacer()
+                Button("Cancel") { isPresented = false }.keyboardShortcut(.cancelAction)
+                Button("Start") {
+                    if store.launch(arguments: form.arguments(store: store, allAgents: agents)) != nil {
+                        isPresented = false
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(form.selectedAgents.count < 2)
+            }
+            .padding(14)
+        }
+        .frame(width: 640, height: 590)
+        .onAppear {
+            casts = store.castFolders()
+            form.castPath = casts.contains { $0.path == initialCast } ? initialCast : (casts.first?.path ?? "")
+            loadCast()
+        }
+    }
+
+    private func loadCast() {
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+            agents = store.personaNames(in: form.castPath)
+            form.selectedAgents = Set(agents)
+            form.topic = store.topic(in: form.castPath)
+        }
+    }
+}
+
+struct SettingsView: View {
+    @EnvironmentObject var store: Store
+    @ObservedObject private var engine = EngineManager.shared
+    @AppStorage("binaryPath") var binaryPath: String = ""
+    @AppStorage("dataDir") var dataDir: String = ""
+    @AppStorage("personasDir") var personasDir: String = ""
+    @AppStorage("llmURL") var llmURL: String = "http://127.0.0.1:8000/v1/chat/completions"
+    @AppStorage("llmModel") var llmModel: String = "Duckets/Qwen4-35B-A3B-Splash-8bit"
+    @AppStorage("llmKeyEnv") var llmKeyEnv: String = ""
+    @AppStorage("charactersOn") var charactersOn = true
+    @AppStorage("startFullScreen") var startFullScreen = true
+
+    var body: some View {
+        Form {
+            Section("Window") {
+                Toggle("Open in full screen", isOn: $startFullScreen)
+            }
+            Section("Engine") {
+                TextField("GitHub repository", text: $engine.repo)
+                Toggle("Install new engine versions automatically", isOn: $engine.autoUpdate)
+                HStack {
+                    EngineBadge()
+                    Button("Check now") { Task { await engine.refresh() } }.disabled(engine.busy)
+                }
+                if let d = engine.lastChecked {
+                    Text("Last checked \(d.formatted(date: .omitted, time: .standard)); newest release \(engine.latestTag)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                PathField(label: "Use this engine binary instead", path: $binaryPath, placeholder: "downloaded engine", folders: false)
+            }
+            Section("Folders") {
+                PathField(label: "Sessions", path: $dataDir, placeholder: EngineManager.supportDir + "/data", folders: true)
+                PathField(label: "Default personas", path: $personasDir, placeholder: EngineManager.supportDir + "/casts/personas-at-crisis", folders: true)
+                Button("Show the app's folder in Finder") {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: EngineManager.supportDir))
+                }
+            }
+            Section("Model") {
+                TextField("Endpoint URL", text: $llmURL)
+                TextField("Model name", text: $llmModel)
+                TextField("Environment variable holding the API key (optional)", text: $llmKeyEnv)
+                Text("The key itself is never stored by the app; the engine reads it from that variable.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Characters") {
+                Toggle("Animated characters (each fetched once from Google's free Noto set, then cached)", isOn: $charactersOn)
+                HStack(spacing: 10) {
+                    ForEach(["Ada", "Bo", "Cy", "Dee", "Eli", "Fay"], id: \.self) { n in AvatarView(name: n, size: 44) }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 640, height: 700)
+    }
+}
+
+// A path setting with a Choose… button. Picking a folder in the panel also
+// grants the app access to it.
+struct PathField: View {
+    let label: String
+    @Binding var path: String
+    let placeholder: String
+    let folders: Bool
+
+    var body: some View {
+        HStack {
+            TextField(label, text: $path, prompt: Text(placeholder))
+            Button("Choose…") {
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = folders
+                panel.canChooseFiles = !folders
+                panel.allowsMultipleSelection = false
+                if panel.runModal() == .OK, let url = panel.url { path = url.path }
+            }
+            if !path.isEmpty {
+                Button { path = "" } label: { Image(systemName: "arrow.uturn.backward") }.help("Back to the default")
+            }
+        }
+    }
+}
