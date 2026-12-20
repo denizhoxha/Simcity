@@ -199,3 +199,49 @@ func TestSalienceAddressedByNameToken(t *testing.T) {
 		t.Fatalf("possessive score %v != plain address %v", possessive, addressed)
 	}
 }
+
+// Gap 6: the shared name matcher changes RETRIEVAL, not just the probe's
+// population. Under a budget that admits exactly one public message, the
+// message addressed by FIRST NAME / POSSESSIVE only is selected; under
+// the OLD full-name rule (strings.Contains of the full persona name) the
+// same fixture selects the other message — the addressed one scored no
+// salience point and lost the tie.
+func TestNameMatcherChangesSelection(t *testing.T) {
+	agent := "Andreas Babler"
+	// Equal length, equal sequence: recency and relevance tie exactly, so
+	// the only difference is the addressed salience point. The addressed
+	// candidate is SECOND in candidate order, so selection order cannot
+	// explain the result.
+	plain := msgCandidate(7, types.StreamPublic, "Bo", "Karner's plan needs settling tonight and fast.")
+	owned := msgCandidate(7, types.StreamPublic, "Cy", "Babler's plan needs settling tonight and fast.")
+	cands := []retrievalCandidate{plain, owned}
+	budget := EstimateTokens(plain.Line) // admits exactly one line
+
+	selected := selectWithinBudget(agent, budgetCfg(), cands, nil, budget)
+	if len(selected) != 1 {
+		t.Fatalf("selection = %d events, want exactly 1", len(selected))
+	}
+	if selected[0].EventID != owned.Event.EventID {
+		t.Fatalf("selected %q, want the first-name/possessive-addressed message", selected[0].EventID)
+	}
+
+	// The OLD rule scored the addressed message 0: strings.Contains of the
+	// full persona name never matched "Babler's ...". With no addressed
+	// point (equivalently, the salience weight zeroed) the two messages
+	// tie and the stable tie-break keeps candidate order — selecting the
+	// OTHER message: the exclusion this gap documents.
+	if strings.Contains(owned.Line, agent) {
+		t.Fatal("old full-name rule unexpectedly matched the possessive")
+	}
+	pbNoSalience := budgetCfg()
+	pbNoSalience.WSalience = 0
+	old := selectWithinBudget(agent, pbNoSalience, cands, nil, budget)
+	if len(old) != 1 || old[0].EventID != plain.Event.EventID {
+		t.Fatalf("old-rule selection = %+v, want the unaddressed message (tie-break by candidate order)", old)
+	}
+
+	// Possessive and plain address match the shared matcher.
+	if !namesAgent("Babler's corridor plan", agent) || !namesAgent("Andreas, settle this", agent) {
+		t.Fatal("name matcher must match possessive and first name")
+	}
+}
