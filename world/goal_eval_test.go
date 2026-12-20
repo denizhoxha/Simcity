@@ -198,7 +198,8 @@ func TestGoalHoldAndLost(t *testing.T) {
 // Replay: resuming the same events reaches the goal at the same sequence
 // and a repeated evaluation writes exactly one goal_reached event.
 func TestGoalReplayAndIdempotentEvent(t *testing.T) {
-	in := goalInputOf(func(g *types.GoalInput) { g.Equals = json.RawMessage(`"ratified"`) }, "1")
+	zero := 0
+	in := goalInputOf(func(g *types.GoalInput) { g.Equals = json.RawMessage(`"ratified"`); g.ClosingTurns = &zero }, "1")
 	hub, dir := bootstrapWithGoal(t, in, "Ada", "Bo")
 	writeState(t, hub, "Ada", "decision", `"ratified"`)
 	writeState(t, hub, "Bo", "decision", `"ratified"`) // second write: same value
@@ -224,6 +225,36 @@ func TestGoalReplayAndIdempotentEvent(t *testing.T) {
 	writeState(t, hub2, "Ada", "decision", `"ratified"`)
 	if evs := goalEvents(t, hub2); len(evs) != 1 {
 		t.Fatalf("goal events after resume write = %d, want 1", len(evs))
+	}
+}
+
+// During closing turns change_state is rejected centrally with a clear
+// reason — the outcome cannot be undone.
+func TestClosingTurnsRejectChangeState(t *testing.T) {
+	ctx := context.Background()
+	in := goalInputOf(func(g *types.GoalInput) { g.Equals = json.RawMessage(`"ratified"`) }, "1") // closing_turns default 1
+	hub, dir := bootstrapWithGoal(t, in, "Ada", "Bo")
+	writeState(t, hub, "Ada", "decision", `"ratified"`)
+	err := hub.ValidateAction("Bo", changeStateAction("Bo", "decision", `"other"`))
+	if err == nil || !strings.Contains(err.Error(), "closing turns") {
+		t.Fatalf("change_state during closing turns: %v", err)
+	}
+	// EVERY change_state is rejected during closing turns — the outcome
+	// cannot be undone, whatever the key.
+	if _, err := hub.ApplyChangeState(ctx, "Bo", "other", json.RawMessage(`1`), nil, ""); err == nil {
+		t.Fatal("unrelated change_state accepted during closing turns")
+	}
+	// Other actions stay available (a closing turn says a closing line).
+	if err := hub.ValidateAction("Bo", types.Action{SchemaVersion: 1, Action: types.ActionSay, Text: "done"}); err != nil {
+		t.Fatalf("say rejected during closing turns: %v", err)
+	}
+	// A resumed session keeps the freeze (the stored goal holds).
+	hub2, err := bootstrapResume(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hub2.ValidateAction("Bo", changeStateAction("Bo", "decision", `"other"`)); err == nil {
+		t.Fatal("resumed session allows change_state after goal_reached")
 	}
 }
 

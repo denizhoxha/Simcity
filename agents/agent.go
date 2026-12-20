@@ -31,6 +31,10 @@ type Agent struct {
 	state               types.AgentState
 	sleepUntil          time.Time
 	consecutiveFailures int
+	// closingSkipped marks the current cycle as a closing turn the
+	// budget refused (amendment A-09), so the runner counts it as
+	// skipped rather than run.
+	closingSkipped bool
 }
 
 // resumePending resumes unfinished durable work from the persisted
@@ -151,7 +155,14 @@ func (a *Agent) cycle(ctx context.Context) error {
 		if err := h.BeginLLMCall(); err != nil {
 			var be *world.ErrBudgetExceeded
 			if errors.As(err, &be) {
-				a.runner.requestEnd(ctx, "budget: "+be.Reason)
+				if a.runner.closingTurnsActive() {
+					// A closing turn the cap refuses is skipped and counted
+					// (amendment A-09); the ending sequence still runs.
+					a.closingSkipped = true
+					h.RecordClosingTurnSkipped()
+					return errAgentDone
+				}
+				a.runner.requestEnd(ctx, "budget: "+be.Reason+a.runner.goalStatusSuffix())
 				return errAgentDone
 			}
 			return a.handleCycleError(ctx, err)

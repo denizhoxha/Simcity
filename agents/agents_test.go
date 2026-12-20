@@ -57,15 +57,17 @@ func noteAction(to, text string) string {
 }
 
 type testRunnerOpts struct {
-	agents       []string
-	backends     map[string]llm.Backend
-	private      bool
-	maxLLMCalls  int
-	maxFailures  int
-	maxRepair    int
-	fault        func(point string) error
-	sessionID    string
-	retryBackoff time.Duration
+	agents         []string
+	backends       map[string]llm.Backend
+	private        bool
+	maxLLMCalls    int
+	maxFailures    int
+	maxRepair      int
+	fault          func(point string) error
+	sessionID      string
+	retryBackoff   time.Duration
+	goal           *types.GoalInput
+	endPassTimeout time.Duration
 }
 
 func newRunner(t *testing.T, dir string, o testRunnerOpts) *agents.Runner {
@@ -83,6 +85,8 @@ func newRunner(t *testing.T, dir string, o testRunnerOpts) *agents.Runner {
 		RetryBackoff:           o.retryBackoff,
 		SkipLLMCheck:           true,
 		FaultHook:              o.fault,
+		EndPassTimeout:         o.endPassTimeout,
+		Goal:                   o.goal,
 	}
 	if o.retryBackoff == 0 {
 		cfg.RetryBackoff = 5 * time.Millisecond

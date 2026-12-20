@@ -185,6 +185,15 @@ type Runner struct {
 	mu        sync.Mutex
 	wg        sync.WaitGroup
 	crash     error
+
+	// Goal-based ending (amendment A-09): the watcher observes a reached
+	// goal, runs the optional closing turns and requests the end.
+	goalMu         sync.Mutex
+	goalHandled    bool
+	closingMu      sync.Mutex
+	closingActive  bool
+	closingPending map[string]bool
+	closingDrain   chan struct{} // buffered 1: the last closing cycle signals it
 }
 
 // NewRunner loads personas, bootstraps (or resumes) the session, wires
@@ -265,13 +274,14 @@ func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	r := &Runner{
-		cfg:     cfg,
-		hub:     hub,
-		q:       q,
-		created: created,
-		runCtx:  runCtx,
-		cancel:  cancel,
-		endCh:   make(chan struct{}),
+		cfg:          cfg,
+		hub:          hub,
+		q:            q,
+		created:      created,
+		runCtx:       runCtx,
+		cancel:       cancel,
+		endCh:        make(chan struct{}),
+		closingDrain: make(chan struct{}, 1),
 	}
 
 	for _, name := range names {
@@ -354,6 +364,12 @@ func (r *Runner) Run(ctx context.Context) error {
 	for _, a := range r.agents {
 		go r.agentLoop(r.runCtx, a)
 	}
+
+	// Goal watcher (amendment A-09): observes the reached goal and runs
+	// the ending sequence (closing turns, then requestEnd). A resumed
+	// session with a stored goal that already holds goes straight to the
+	// end — closing turns are never repeated across restarts.
+	go r.watchGoal()
 
 	// Monitor: session completion conditions (R6.2) and crash detection.
 	monDone := make(chan struct{})
@@ -672,7 +688,9 @@ func (r *Runner) agentLoop(ctx context.Context, a *Agent) {
 			return
 		}
 
-		if err := a.cycle(ctx); err != nil {
+		err := a.cycle(ctx)
+		r.noteClosingTurn(a) // goal closing-turn accounting (amendment A-09)
+		if err != nil {
 			if errors.Is(err, errAgentDone) {
 				return
 			}
@@ -756,4 +774,161 @@ func LoadPersonas(dir string) (map[string]*types.Persona, error) {
 func goalSummary(g *types.GoalConfig) string {
 	return fmt.Sprintf("%s; endorsements %d; hold_events %d; closing_turns %d; visible %v",
 		g.ConditionText(), g.Endorsements, g.HoldEvents, g.ClosingTurns, g.Visible)
+}
+
+// watchGoal observes the goal-based ending condition (amendment A-09):
+// when the hub reports the goal reached, the ending sequence runs — the
+// optional closing turns, then requestEnd with the goal reason. It also
+// covers the resume case: a resumed session whose stored goal already
+// holds goes straight to the end (no closing turns are repeated).
+func (r *Runner) watchGoal() {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	reached := r.hub.GoalReachedChan()
+	for {
+		select {
+		case <-r.endCh:
+			return
+		case <-r.runCtx.Done():
+			return
+		case <-reached:
+		case <-ticker.C:
+		}
+		prog := r.hub.GoalProgress()
+		if !prog.Reached {
+			continue
+		}
+		r.goalMu.Lock()
+		if r.goalHandled {
+			r.goalMu.Unlock()
+			return
+		}
+		r.goalHandled = true
+		r.goalMu.Unlock()
+		r.handleGoalReached(prog)
+		return
+	}
+}
+
+// handleGoalReached runs the goal ending sequence: closing turns (when
+// configured and this run created the session) and then requestEnd with
+// the goal reason. Closing turns use normal budget accounting: a cap
+// that refuses them skips and counts them; the end still runs.
+func (r *Runner) handleGoalReached(prog world.GoalProgress) {
+	ctx := context.Background()
+	g := r.hub.Config().Goal
+	if g == nil {
+		return
+	}
+	// Resume: go straight to the ending sequence (the spec's resume
+	// rule); closing turns already committed are never repeated.
+	if !r.created || g.ClosingTurns < 1 {
+		r.requestEnd(ctx, prog.EndReason)
+		return
+	}
+	states := r.hub.AgentStates()
+	var pending []string
+	for _, a := range r.agents {
+		if st := states[a.id]; st == types.AgentStopped || st == types.AgentFailed {
+			continue
+		}
+		pending = append(pending, a.id)
+	}
+	if len(pending) == 0 {
+		r.requestEnd(ctx, prog.EndReason)
+		return
+	}
+	if bs := r.hub.BudgetStatus(); bs.Exceeded {
+		for range pending {
+			r.hub.RecordClosingTurnSkipped()
+			log.Printf("corridor: session %s closing turn skipped (budget: %s)", r.hub.SessionID(), bs.Reason)
+		}
+		r.requestEnd(ctx, prog.EndReason)
+		return
+	}
+	r.closingMu.Lock()
+	r.closingActive = true
+	r.closingPending = map[string]bool{}
+	for _, id := range pending {
+		r.closingPending[id] = true
+	}
+	r.closingMu.Unlock()
+	log.Printf("corridor: session %s goal reached (%s); %d closing turn(s) scheduled", r.hub.SessionID(), prog.EndReason, len(pending))
+	for _, id := range pending {
+		r.q.Mark(queue.WakeSignal{AgentID: id, Reason: queue.ReasonEvent})
+	}
+	// Wait for every closing cycle, bounded: a stuck agent must not
+	// block the ending forever.
+	bound := 2 * r.cfg.EndPassTimeout
+	deadline := time.After(bound)
+	for {
+		r.closingMu.Lock()
+		n := len(r.closingPending)
+		r.closingMu.Unlock()
+		if n == 0 {
+			break
+		}
+		select {
+		case <-r.closingDrain:
+		case <-deadline:
+			r.closingMu.Lock()
+			left := len(r.closingPending)
+			r.closingPending = map[string]bool{}
+			r.closingMu.Unlock()
+			log.Printf("corridor: session %s closing turns: %d agent(s) did not cycle within %s; proceeding to end", r.hub.SessionID(), left, bound)
+		case <-r.endCh:
+			return // the session ended another way in the meantime
+		}
+	}
+	r.closingMu.Lock()
+	r.closingActive = false
+	r.closingMu.Unlock()
+	r.requestEnd(ctx, prog.EndReason)
+}
+
+// noteClosingTurn records the end of one agent's decision cycle while
+// the closing phase is active. A cycle the budget refused is counted as
+// skipped, not as run.
+func (r *Runner) noteClosingTurn(a *Agent) {
+	a.runner.closingMu.Lock()
+	if !r.closingActive || !r.closingPending[a.id] {
+		r.closingMu.Unlock()
+		return
+	}
+	delete(r.closingPending, a.id)
+	drained := len(r.closingPending) == 0
+	r.closingMu.Unlock()
+	if a.closingSkipped {
+		// already counted as skipped at refusal
+	} else {
+		r.hub.RecordClosingTurnRun()
+		log.Printf("corridor: session %s closing turn %s done", r.hub.SessionID(), a.id)
+	}
+	if drained {
+		select {
+		case r.closingDrain <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// closingActive reports whether the closing-turn phase is active.
+func (r *Runner) closingTurnsActive() bool {
+	r.closingMu.Lock()
+	defer r.closingMu.Unlock()
+	return r.closingActive
+}
+
+// goalStatusSuffix renders the goal status appended to a budget end
+// reason (amendment A-09): e.g.
+// "(goal not reached: 2 of 4 endorsements)".
+func (r *Runner) goalStatusSuffix() string {
+	prog := r.hub.GoalProgress()
+	if !prog.Configured {
+		return ""
+	}
+	if prog.Reached {
+		return " (goal reached)"
+	}
+	return fmt.Sprintf(" (goal not reached: %d of %d endorsements)", len(prog.Endorsers), prog.Needed)
 }

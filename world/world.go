@@ -781,6 +781,9 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 			return validationErr("text", "%s text exceeds 4000 characters", a.Action)
 		}
 	case types.ActionChangeState:
+		if h.goalClosing {
+			return validationErr("closing_turns", "the session goal is reached; world state is final during closing turns — change_state is closed")
+		}
 		if len(a.Key) == 0 || len(a.Key) > 64 {
 			return validationErr("key", "change_state key must be 1..64 characters")
 		}
@@ -1159,6 +1162,10 @@ func (h *Hub) ApplyChangeState(ctx context.Context, agent, key string, value jso
 // hold h.mu.
 func (h *Hub) applyChangeStateLocked(ctx context.Context, d types.Decision) (types.Event, error) {
 	key := d.Action.Key
+	if h.goalClosing {
+		// Closing turns (amendment A-09): the outcome cannot be undone.
+		return types.Event{}, errors.New("world: the session goal is reached; world state is final during closing turns")
+	}
 	// Central re-check (R2.3) for every application path — including the
 	// observer's ApplyChangeState, where an intervention may set the goal
 	// key but may NOT endorse on an agent's behalf (amendment A-09).

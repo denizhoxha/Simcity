@@ -153,8 +153,8 @@ func TestInterventionCanSetGoalButNotEndorse(t *testing.T) {
 // subscriptions (R3.9 extension).
 func TestGoalKeysWakeAllAgents(t *testing.T) {
 	ctx := context.Background()
-	one := 1
-	in := types.GoalInput{Key: "decision", Exists: true, EndorsementsSpec: "1", ClosingTurns: &one}
+	zero := 0
+	in := types.GoalInput{Key: "decision", Exists: true, EndorsementsSpec: "1", ClosingTurns: &zero}
 	hub := subGoalHub(t, &in) // nobody subscribes to "decision" or endorsements
 	consume := func(agents ...string) {
 		for _, a := range agents {
