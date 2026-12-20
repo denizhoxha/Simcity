@@ -184,7 +184,7 @@ struct SessionDetail: View {
                 StageView(session: session).tabItem { Text("Stage") }.tag(5)
                 TranscriptView().tabItem { Text("Conversation") }.tag(0)
                 StateView(session: session).tabItem { Text("Session & whiteboard") }.tag(1)
-                AgentsView().tabItem { Text("Agents") }.tag(2)
+                AgentsView(session: session).tabItem { Text("Agents") }.tag(2)
                 DashboardView(session: session).tabItem { Text("Dashboard") }.tag(3)
                 LogView(run: run, sessionID: session.id).tabItem { Text("Engine log") }.tag(4)
             }
@@ -415,62 +415,6 @@ struct StateView: View {
                     }
                 }
             }
-        }
-    }
-}
-
-struct AgentsView: View {
-    @EnvironmentObject var store: Store
-    @State private var probeRun: EngineRun?
-    @State private var probeTokens = 0
-    @State private var probeLLM = false
-    var body: some View {
-        VStack(spacing: 6) {
-        HStack {
-            Text("Recall probe:").font(.caption).foregroundStyle(.secondary)
-            Stepper("budget \(probeTokens == 0 ? "as recorded" : "\(probeTokens) tokens")", value: $probeTokens, in: 0...64_000, step: 4_000).font(.caption)
-            Toggle("also ask the model", isOn: $probeLLM).font(.caption)
-            Spacer()
-        }
-        List {
-            HStack {
-                Text("Agent").frame(maxWidth: .infinity, alignment: .leading)
-                Text("State").frame(width: 90, alignment: .leading)
-                Text("Said").frame(width: 60, alignment: .trailing)
-                Text("Whispers out").frame(width: 100, alignment: .trailing)
-                Text("Whispers in").frame(width: 100, alignment: .trailing)
-                Text("Notes").frame(width: 60, alignment: .trailing)
-                Text("").frame(width: 58)
-            }
-            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            ForEach(store.agentRows) { a in
-                HStack {
-                    HStack(spacing: 7) {
-                        AvatarView(name: a.name, size: 26)
-                        Text(a.name)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                    Text(a.state).font(.caption).frame(width: 90, alignment: .leading)
-                    Text("\(a.messages)").frame(width: 60, alignment: .trailing)
-                    Text("\(a.whispersSent)").frame(width: 100, alignment: .trailing)
-                    Text("\(a.whispersReceived)").frame(width: 100, alignment: .trailing)
-                    Text("\(a.notes)").frame(width: 60, alignment: .trailing)
-                    Button("Probe") {
-                        if let s = store.selected { probeRun = store.probe(s, agent: a.name, totalTokens: probeTokens, llm: probeLLM) }
-                    }
-                    .controlSize(.small).disabled(!store.engineExists)
-                    .help("Measures how much of this agent's history its prompt still contains")
-                }
-                .monospacedDigit()
-            }
-        }
-        }
-        .sheet(item: $probeRun) { run in
-            VStack(alignment: .leading) {
-                Text("Recall probe").font(.headline)
-                LogBody(run: run)
-                HStack { Spacer(); Button("Close") { probeRun = nil }.keyboardShortcut(.defaultAction) }
-            }
-            .padding(14).frame(width: 640, height: 480)
         }
     }
 }
