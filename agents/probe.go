@@ -394,13 +394,17 @@ func llmProbe(ctx context.Context, backend llm.Backend, prompt string, evs []typ
 }
 
 // classifyProbeAnswer is the deterministic scoring: normalised answer vs
-// the first 150 characters of the normalised source.
+// the source's opening — the first sentence when it is short enough to
+// be what the question asked for, otherwise the first 150 characters.
 func classifyProbeAnswer(answer, source string) string {
 	norm := normalizeProbeText(answer)
 	if strings.HasPrefix(norm, "unknown") && len(norm) <= 12 {
 		return "unknown"
 	}
 	want := normalizeProbeText(source)
+	if i := strings.Index(want, ". "); i >= 0 && i < 150 {
+		want = want[:i+1] // a first sentence shorter than the cap
+	}
 	if r := []rune(want); len(r) > 150 {
 		want = string(r[:150])
 	}

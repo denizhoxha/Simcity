@@ -58,4 +58,21 @@ func TestClassifyProbeAnswer(t *testing.T) {
 	if c := classifyProbeAnswer("something else", "A short line"); c != "wrong" {
 		t.Fatalf("mismatch = %q, want wrong", c)
 	}
+	// A first sentence shorter than the cap: the answer reproducing that
+	// sentence scores correct even though the source continues.
+	multi := "Andreas — the word is given. " + repeatTo(200)
+	if c := classifyProbeAnswer("Andreas — the word is given.", multi); c != "correct" {
+		t.Fatalf("short first sentence = %q, want correct", c)
+	}
+	if c := classifyProbeAnswer("Andreas — the word is given. Table it.", multi); c != "correct" {
+		t.Fatalf("two sentences = %q, want correct (the answer contains the first sentence)", c)
+	}
+}
+
+func repeatTo(n int) string {
+	s := ""
+	for len(s) < n {
+		s += "The rest of the message goes on and on beyond the cap. "
+	}
+	return s
 }
