@@ -1,0 +1,69 @@
+# Corridor for macOS
+
+A desktop app for the Corridor engine. It downloads the engine from this
+project's GitHub releases, starts sessions, and shows them live, so nothing
+has to be done in a terminal.
+
+![The stage during a replay](docs/stage.jpg)
+
+## Install
+
+Download `Corridor-macOS.zip` from the project's releases, unzip it and move
+`Corridor.app` to Applications. The app is not signed with a Developer ID,
+so the first time open it with right-click → Open.
+
+Requires macOS 14 or later on Apple Silicon, and an OpenAI-compatible chat
+completions endpoint for the agents (a local model server works).
+
+## What it does
+
+- **Engine from GitHub.** On launch the app looks for the newest release
+  that carries a macOS engine archive, checks the download against the
+  release's published SHA-256, and installs it. New versions install
+  automatically; this can be turned off, and a local engine binary can be
+  used instead.
+- **Sessions.** Start a session from a form that covers every engine
+  option: topic, cast and agents, call, token, cost and time limits, a goal
+  with endorsements, the private channel, carryover memory, the model
+  endpoint and key variable, conflict policy, repair attempts and the
+  summarising threshold. Stop is graceful; a stopped session can be resumed.
+- **Stage.** A game-like view: each agent is an animated character at a
+  table. The speaker steps forward and its words type into a dialogue box;
+  a whisper sends a note across the table; endorsements fill the goal ring;
+  reaching the goal puts a trophy on the table. Any session can be replayed
+  at 1×, 2× or 4×.
+- **Other views.** The conversation (with an observer view of private
+  messages), world state and its history, per-agent counts with the recall
+  probe, metrics, and the engine's log.
+- **Casts.** Describe a situation and let the model draft the personas, or
+  write them by hand.
+
+![Reactions during a whisper](docs/reactions.jpg)
+
+## Where things are kept
+
+Everything is under `~/Library/Application Support/Corridor`: the engine
+(`engine/<version>/`), sessions (`data/`) and casts (`casts/`). Both
+folders can be pointed elsewhere in Settings (Cmd-,).
+
+## Build from source
+
+```bash
+./make-app.sh && open CorridorUI.app
+```
+
+Needs Xcode's Swift toolchain. Swift Package Manager fetches two libraries:
+[Lottie](https://github.com/airbnb/lottie-spm) plays the character
+animations and [Pow](https://github.com/EmergeTools/Pow) provides
+transitions.
+
+## Credits
+
+Characters and reactions are Google's Noto animated emoji (CC BY 4.0),
+fetched from `fonts.gstatic.com` the first time each is needed and cached
+under `~/Library/Caches/local.corridor.ui`. Only the emoji code is
+requested; agent names are not sent.
+
+## Not there yet
+
+Rooms, sending interventions, editing an existing cast.

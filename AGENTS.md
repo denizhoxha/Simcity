@@ -35,6 +35,8 @@ gofmt -l . && go vet ./... && go test ./... -race
 
 ## Constraints
 
-- Go standard library only; one binary, one process.
+- The engine is Go standard library only; one binary, one process.
+- `mac-ui/` is a separate macOS app (Swift) that drives the engine binary;
+  it never changes engine behaviour, and the engine never depends on it.
 - Session data under `corridor-data/` is evidence: never rewrite it. Run
   experiments in a temporary data directory.

@@ -234,6 +234,13 @@ carryover lives one level up, under `<data-dir>/memory/<agent>/`.
 Session folders are **historical evidence**: the runner never rewrites them,
 and old sessions resume via reconciliation.
 
+## macOS app
+
+`mac-ui/` holds a desktop app that downloads the engine from the releases,
+starts sessions from a form and shows them live, including an animated
+stage with replay. See `mac-ui/README.md`; a built app is attached to the
+releases.
+
 ## Tests
 
 ```bash

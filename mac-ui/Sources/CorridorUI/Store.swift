@@ -1,0 +1,447 @@
+import Foundation
+import SwiftUI
+
+// One event file from a session's events/ folder.
+struct Ev: Identifiable {
+    let id: String
+    let stream: String
+    let seq: Int
+    let type: String
+    let actor: String
+    let createdAt: Date
+    let payload: [String: Any]
+
+    var text: String { payload["text"] as? String ?? "" }
+    var to: String { payload["to"] as? String ?? "" }
+}
+
+struct SessionInfo: Identifiable, Hashable {
+    let id: String
+    let path: String
+    let topic: String
+    let state: String
+    let createdAt: Date
+    let agents: [String]
+    let goalSummary: String
+    let goalKey: String
+    let goalNeeded: Int
+    let carryover: Bool
+}
+
+struct StateEntry: Identifiable {
+    var id: String { key }
+    let key: String
+    let value: String
+    let writer: String
+    let seq: Int
+}
+
+struct AgentRow: Identifiable {
+    var id: String { name }
+    let name: String
+    let state: String
+    let messages: Int
+    let whispersSent: Int
+    let whispersReceived: Int
+    let notes: Int
+}
+
+
+let isoFrac: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+}()
+let isoPlain = ISO8601DateFormatter()
+
+func parseDate(_ s: Any?) -> Date {
+    guard let s = s as? String else { return .distantPast }
+    return isoFrac.date(from: s) ?? isoPlain.date(from: s) ?? .distantPast
+}
+
+func jsonObject(atPath path: String) -> [String: Any]? {
+    guard let data = FileManager.default.contents(atPath: path) else { return nil }
+    return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+}
+
+func compactJSON(_ v: Any?) -> String {
+    guard let v = v else { return "" }
+    if let s = v as? String { return s }
+    if v is NSNull { return "null" }
+    if let data = try? JSONSerialization.data(withJSONObject: v, options: [.fragmentsAllowed, .sortedKeys]),
+       let s = String(data: data, encoding: .utf8) {
+        return s
+    }
+    return "\(v)"
+}
+
+// A running engine process started from this app.
+final class EngineRun: ObservableObject, Identifiable {
+    let id = UUID()
+    let process = Process()
+    @Published var log: String = ""
+    @Published var sessionID: String?
+    @Published var running = true
+    let startedAt = Date()
+}
+
+@MainActor
+final class Store: ObservableObject {
+    @AppStorage("binaryPath") var binaryPathOverride: String = ""
+    @AppStorage("dataDir") var dataDirOverride: String = ""
+    @AppStorage("personasDir") var personasDirOverride: String = ""
+    @AppStorage("llmURL") var llmURL: String = "http://127.0.0.1:8000/v1/chat/completions"
+    @AppStorage("llmModel") var llmModel: String = "Duckets/Qwen4-35B-A3B-Splash-8bit"
+    @AppStorage("llmKeyEnv") var llmKeyEnv: String = ""
+
+    @Published var sessions: [SessionInfo] = []
+    @Published var selectedID: String?
+    @Published var publicEvents: [Ev] = []
+    @Published var privateEvents: [Ev] = []
+    @Published var stateEvents: [Ev] = []
+    @Published var systemEvents: [Ev] = []
+    @Published var stateEntries: [StateEntry] = []
+    @Published var agentRows: [AgentRow] = []
+    @Published var metrics: [(String, String)] = []
+    @Published var runs: [EngineRun] = []
+    @Published var appLog: String = ""
+    @Published var lastError: String?
+
+    private var cache: [String: Ev] = [:]
+    private var timer: Timer?
+
+    /// A binary chosen in Settings wins; otherwise the engine downloaded from GitHub.
+    var binaryPath: String { binaryPathOverride.isEmpty ? EngineManager.shared.binary : binaryPathOverride }
+    var dataDir: String { dataDirOverride.isEmpty ? EngineManager.supportDir + "/data" : dataDirOverride }
+    var personasDir: String { personasDirOverride.isEmpty ? EngineManager.supportDir + "/casts/personas-at-crisis" : personasDirOverride }
+    var engineExists: Bool { FileManager.default.isExecutableFile(atPath: binaryPath) }
+
+    var selected: SessionInfo? { sessions.first { $0.id == selectedID } }
+
+    /// False until the first read of the data folder has returned. macOS may
+    /// hold that read while it asks the user for access to the folder; doing
+    /// it off the main thread keeps the window responsive meanwhile.
+    @Published var folderReady = false
+
+    func start() {
+        let dir = dataDir
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = try? FileManager.default.contentsOfDirectory(atPath: dir)
+            DispatchQueue.main.async {
+                self.folderReady = true
+                self.refreshSessions()
+                self.timer?.invalidate()
+                self.timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+                    Task { @MainActor in self?.tick() }
+                }
+            }
+        }
+    }
+
+    private func tick() {
+        refreshSessions()
+        reloadSelected()
+    }
+
+    // MARK: sessions
+
+    func refreshSessions() {
+        let fm = FileManager.default
+        var out: [SessionInfo] = []
+        for name in (try? fm.contentsOfDirectory(atPath: dataDir)) ?? [] {
+            let path = dataDir + "/" + name
+            guard let cfg = jsonObject(atPath: path + "/session.json") else { continue }
+            var goalSummary = ""
+            var goalKey = ""
+            var needed = 0
+            if let g = cfg["goal"] as? [String: Any], let key = g["key"] as? String {
+                goalKey = key
+                needed = g["endorsements"] as? Int ?? 1
+                if let oneOf = g["one_of"] { goalSummary = "\(key) is one of \(compactJSON(oneOf))" }
+                else if let eq = g["equals"] { goalSummary = "\(key) = \(compactJSON(eq))" }
+                else { goalSummary = "\(key) is set" }
+                if needed > 1 { goalSummary += ", \(needed) endorsements" }
+            }
+            out.append(SessionInfo(
+                id: cfg["session_id"] as? String ?? name,
+                path: path,
+                topic: cfg["topic"] as? String ?? "",
+                state: cfg["session_state"] as? String ?? "?",
+                createdAt: parseDate(cfg["created_at"]),
+                agents: cfg["agents"] as? [String] ?? [],
+                goalSummary: goalSummary,
+                goalKey: goalKey,
+                goalNeeded: needed,
+                carryover: cfg["carryover"] as? Bool ?? false))
+        }
+        out.sort { $0.createdAt > $1.createdAt }
+        if out != sessions { sessions = out }
+    }
+
+    func select(_ id: String?) {
+        selectedID = id
+        cache.removeAll()
+        reloadSelected()
+    }
+
+    private func loadEvents(dir: String) -> [Ev] {
+        let fm = FileManager.default
+        var out: [Ev] = []
+        for name in ((try? fm.contentsOfDirectory(atPath: dir)) ?? []).sorted() where name.hasSuffix(".json") {
+            let p = dir + "/" + name
+            if let ev = cache[p] { out.append(ev); continue }
+            guard let d = jsonObject(atPath: p) else { continue }
+            let ev = Ev(
+                id: d["event_id"] as? String ?? p,
+                stream: d["stream_id"] as? String ?? "",
+                seq: d["stream_seq"] as? Int ?? 0,
+                type: d["event_type"] as? String ?? "",
+                actor: d["actor"] as? String ?? "",
+                createdAt: parseDate(d["created_at"]),
+                payload: d["payload"] as? [String: Any] ?? [:])
+            cache[p] = ev
+            out.append(ev)
+        }
+        return out
+    }
+
+    func reloadSelected() {
+        guard let s = selected else {
+            publicEvents = []; privateEvents = []; stateEvents = []; systemEvents = []
+            stateEntries = []; agentRows = []; metrics = []
+            return
+        }
+        let fm = FileManager.default
+        let pub = loadEvents(dir: s.path + "/events/public")
+        if pub.count != publicEvents.count { publicEvents = pub }
+
+        var priv: [Ev] = []
+        for agent in (try? fm.contentsOfDirectory(atPath: s.path + "/events/private")) ?? [] {
+            priv += loadEvents(dir: s.path + "/events/private/" + agent)
+        }
+        priv.sort { $0.createdAt < $1.createdAt }
+        if priv.count != privateEvents.count { privateEvents = priv }
+
+        let st = loadEvents(dir: s.path + "/events/state")
+        if st.count != stateEvents.count {
+            stateEvents = st
+            var latest: [String: StateEntry] = [:]
+            for ev in st {
+                guard let key = ev.payload["key"] as? String else { continue }
+                latest[key] = StateEntry(key: key, value: compactJSON(ev.payload["value"]), writer: ev.actor, seq: ev.seq)
+            }
+            stateEntries = latest.values.sorted { $0.key < $1.key }
+        }
+
+        let sys = loadEvents(dir: s.path + "/events/interventions")
+        if sys.count != systemEvents.count { systemEvents = sys }
+
+        // Agents
+        var rows: [AgentRow] = []
+        for a in s.agents {
+            let cp = jsonObject(atPath: s.path + "/checkpoints/" + a + "/checkpoint.json")
+            let notesPath = s.path + "/memory/" + a + "/index.jsonl"
+            let notes = (try? String(contentsOfFile: notesPath, encoding: .utf8))?
+                .split(separator: "\n").count ?? 0
+            rows.append(AgentRow(
+                name: a,
+                state: cp?["agent_state"] as? String ?? "—",
+                messages: pub.filter { $0.actor == a && $0.type == "message" }.count,
+                whispersSent: priv.filter { $0.actor == a }.count,
+                whispersReceived: priv.filter { $0.stream == "private:" + a }.count,
+                notes: notes))
+        }
+        agentRows = rows
+
+        // Metrics
+        if let m = jsonObject(atPath: s.path + "/artifacts/metrics.json") {
+            metrics = m.keys.sorted().map { ($0, compactJSON(m[$0])) }
+        } else {
+            metrics = []
+        }
+    }
+
+    /// Endorsements per value for the selected session's goal.
+    var goalTally: [(value: String, agents: [String])] {
+        guard let s = selected, !s.goalKey.isEmpty else { return [] }
+        let prefix = s.goalKey + "/endorse/"
+        var byValue: [String: [String]] = [:]
+        for e in stateEntries where e.key.hasPrefix(prefix) && e.value != "null" {
+            byValue[e.value, default: []].append(String(e.key.dropFirst(prefix.count)))
+        }
+        return byValue.map { (value: $0.key, agents: $0.value.sorted()) }.sorted { $0.agents.count > $1.agents.count }
+    }
+
+    // MARK: engine
+
+    func personaNames() -> [String] {
+        let fm = FileManager.default
+        return ((try? fm.contentsOfDirectory(atPath: personasDir)) ?? []).filter { name in
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: personasDir + "/" + name, isDirectory: &isDir) && isDir.boolValue && !name.hasPrefix(".")
+        }.sorted()
+    }
+
+    func defaultTopic() -> String {
+        let p = personasDir + "/TOPIC.md"
+        return (try? String(contentsOfFile: p, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    func run(for sessionID: String) -> EngineRun? {
+        runs.last { $0.sessionID == sessionID }
+    }
+
+    @discardableResult
+    func launch(arguments: [String], executable: String? = nil, cwd: String? = nil, selectNewSession: Bool = true) -> EngineRun? {
+        let exe = executable ?? binaryPath
+        guard FileManager.default.isExecutableFile(atPath: exe) else {
+            lastError = "Not found or not executable: \(exe)"
+            return nil
+        }
+        let run = EngineRun()
+        run.process.executableURL = URL(fileURLWithPath: exe)
+        run.process.arguments = arguments
+        run.process.currentDirectoryURL = URL(fileURLWithPath: cwd ?? EngineManager.supportDir)
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+        run.process.environment = env
+        let pipe = Pipe()
+        run.process.standardOutput = pipe
+        run.process.standardError = pipe
+        run.log = "$ \(exe) \(arguments.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " "))\n\n"
+        pipe.fileHandleForReading.readabilityHandler = { [weak self, weak run] h in
+            let data = h.availableData
+            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+            Task { @MainActor in
+                guard let run = run else { return }
+                run.log += chunk
+                if run.sessionID == nil, selectNewSession,
+                   let r = chunk.range(of: #"session (\S+) "#, options: .regularExpression) {
+                    let id = String(chunk[r]).dropFirst("session ".count).trimmingCharacters(in: .whitespaces)
+                    run.sessionID = id
+                    if let i = arguments.firstIndex(of: "-personas"), i + 1 < arguments.count {
+                        self?.rememberCast(arguments[i + 1], for: id)
+                    }
+                    self?.refreshSessions()
+                    self?.select(id)
+                }
+            }
+        }
+        run.process.terminationHandler = { [weak run] p in
+            Task { @MainActor in
+                run?.running = false
+                run?.log += "\n[process ended, exit code \(p.terminationStatus)]\n"
+            }
+        }
+        do {
+            try run.process.run()
+        } catch {
+            lastError = "Could not start: \(error.localizedDescription)"
+            return nil
+        }
+        runs.append(run)
+        return run
+    }
+
+    func stop(_ run: EngineRun) {
+        if run.process.isRunning { run.process.interrupt() }
+    }
+
+    func stopAll() {
+        for r in runs where r.process.isRunning { r.process.interrupt() }
+    }
+
+    /// Which personas folder each session was started with, so a resume
+    /// loads the same cast.
+    func rememberCast(_ path: String, for sessionID: String) {
+        var m = UserDefaults.standard.dictionary(forKey: "sessionCasts") as? [String: String] ?? [:]
+        m[sessionID] = path
+        UserDefaults.standard.set(m, forKey: "sessionCasts")
+    }
+
+    func cast(for sessionID: String) -> String {
+        let m = UserDefaults.standard.dictionary(forKey: "sessionCasts") as? [String: String] ?? [:]
+        return m[sessionID] ?? personasDir
+    }
+
+    func resume(_ s: SessionInfo) {
+        var args = ["-data-dir", dataDir, "-personas", cast(for: s.id), "-session-id", s.id,
+                    "-llm-url", llmURL, "-llm-model", llmModel]
+        if !llmKeyEnv.isEmpty { args += ["-llm-key-env", llmKeyEnv] }
+        let run = launch(arguments: args, selectNewSession: false)
+        run?.sessionID = s.id
+    }
+
+    /// Runs the engine's offline recall probe for one agent of a session.
+    @discardableResult
+    func probe(_ s: SessionInfo, agent: String, totalTokens: Int, llm: Bool) -> EngineRun? {
+        var args = ["-data-dir", dataDir, "-personas", cast(for: s.id), "-probe", s.id, "-probe-agent", agent]
+        if totalTokens > 0 { args += ["-probe-total-tokens", String(totalTokens)] }
+        if llm { args += ["-probe-llm", "-llm-url", llmURL, "-llm-model", llmModel] }
+        let run = launch(arguments: args, selectNewSession: false)
+        run?.sessionID = "__probe__"
+        return run
+    }
+}
+
+struct NewSessionForm {
+    var topic: String = ""
+    var castPath: String = ""
+    var selectedAgents: Set<String> = []
+    var maxCalls: Int = 60
+    var maxWallClockMin: Int = 0
+    var temperature: Double = 0.7
+    var carryover = true
+    var privateChannel = true
+    var useGoal = false
+    var goalKey = "decision"
+    var goalValues = "province, all-at-once"
+    var goalEndorsements = "majority"
+    var goalEndorsementCount = 2
+    var goalHoldEvents = 0
+    var goalClosingTurn = true
+    var goalVisible = true
+    var maxTokens = 0
+    var maxCostUSD = 0.0
+    var conflictPolicy = "lww"
+    var skipLLMCheck = false
+    var maxRepair = 3
+    var consolidateAbove = 0
+    var llmURL = ""
+    var llmModel = ""
+    var llmKeyEnv = ""
+
+    @MainActor func arguments(store: Store, allAgents: [String]) -> [String] {
+        var a = ["-data-dir", store.dataDir, "-personas", castPath.isEmpty ? store.personasDir : castPath,
+                 "-llm-url", llmURL.isEmpty ? store.llmURL : llmURL,
+                 "-llm-model", llmModel.isEmpty ? store.llmModel : llmModel,
+                 "-conflict-policy", conflictPolicy, "-max-repair", String(maxRepair),
+                 "-temperature", String(temperature),
+                 "-carryover=\(carryover)", "-private=\(privateChannel)"]
+        if !topic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { a += ["-topic", topic] }
+        if !selectedAgents.isEmpty && selectedAgents.count < allAgents.count {
+            a += ["-agents", selectedAgents.sorted().joined(separator: ",")]
+        }
+        let keyEnv = llmKeyEnv.isEmpty ? store.llmKeyEnv : llmKeyEnv
+        if !keyEnv.isEmpty { a += ["-llm-key-env", keyEnv] }
+        if skipLLMCheck { a += ["-skip-llm-check"] }
+        if maxTokens > 0 { a += ["-max-tokens", String(maxTokens)] }
+        if maxCostUSD > 0 { a += ["-max-cost", String(maxCostUSD)] }
+        if consolidateAbove > 0 { a += ["-consolidate-above", String(consolidateAbove)] }
+        if maxCalls > 0 { a += ["-max-llm-calls", String(maxCalls)] }
+        if maxWallClockMin > 0 { a += ["-max-wall-clock", String(maxWallClockMin * 60)] }
+        if useGoal, !goalKey.isEmpty {
+            let values = goalValues.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            var goal: [String: Any] = ["key": goalKey, "hold_events": goalHoldEvents,
+                                       "closing_turns": goalClosingTurn ? 1 : 0, "visible": goalVisible]
+            if values.count == 1 { goal["equals"] = values[0] } else if values.count > 1 { goal["one_of"] = values } else { goal["exists"] = true }
+            let path = NSTemporaryDirectory() + "corridor-goal-\(UUID().uuidString).json"
+            if let data = try? JSONSerialization.data(withJSONObject: goal) {
+                FileManager.default.createFile(atPath: path, contents: data)
+                a += ["-goal-file", path, "-goal-endorsements",
+                      goalEndorsements == "n" ? String(goalEndorsementCount) : goalEndorsements]
+            }
+        }
+        return a
+    }
+}
