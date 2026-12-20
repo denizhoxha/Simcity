@@ -842,7 +842,7 @@ func (h *Hub) checkStateKeyLocked(agentID, key string, value json.RawMessage) er
 	}
 	for _, r := range agent {
 		// The agent part carries a real name (spaces allowed), so the key
-		// charset does not apply — but control characters never do (D-43).
+		// charset does not apply — but control characters never do.
 		if !unicode.IsPrint(r) {
 			return validationErr("key", "endorsement key agent part must be printable text")
 		}
