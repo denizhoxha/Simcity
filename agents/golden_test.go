@@ -28,20 +28,20 @@ type goldenCall struct {
 }
 
 type goldenEvent struct {
-	Seq       int64   `json:"stream_seq"`
-	Actor     string  `json:"actor"`
-	EventType string  `json:"event_type"`
-	Text      string  `json:"text,omitempty"`
-	Key       string  `json:"key,omitempty"`
-	Value     string  `json:"value,omitempty"`
-	Stub      string  `json:"stub,omitempty"`
-	To        string  `json:"to,omitempty"`
-	Source    string  `json:"source,omitempty"`
-	IntText   string  `json:"intervention_text,omitempty"`
-	Reason    string  `json:"reason,omitempty"`
-	Scope     string  `json:"scope,omitempty"`
-	From      string  `json:"from,omitempty"`
-	ToState   string  `json:"to_state,omitempty"`
+	Seq       int64  `json:"stream_seq"`
+	Actor     string `json:"actor"`
+	EventType string `json:"event_type"`
+	Text      string `json:"text,omitempty"`
+	Key       string `json:"key,omitempty"`
+	Value     string `json:"value,omitempty"`
+	Stub      string `json:"stub,omitempty"`
+	To        string `json:"to,omitempty"`
+	Source    string `json:"source,omitempty"`
+	IntText   string `json:"intervention_text,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	Scope     string `json:"scope,omitempty"`
+	From      string `json:"from,omitempty"`
+	ToState   string `json:"to_state,omitempty"`
 }
 
 // tsRe matches the RFC3339 timestamps embedded in transcript lines; they

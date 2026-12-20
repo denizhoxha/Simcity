@@ -96,7 +96,21 @@ const (
 	EventStateChange        EventType = "state_change"         // world-state mutation (R3.11)
 	EventIntervention       EventType = "intervention"         // external injection (R4.5)
 	EventLifecycle          EventType = "lifecycle"            // session/agent lifecycle (R2.8/R2.9)
+	// Goal-based ending (amendment A-09): durable goal lifecycle events.
+	// Control plane like EventLifecycle — they wake no agent.
+	EventGoalReached EventType = "goal_reached" // the session goal holds; the session will end
+	EventGoalHolding EventType = "goal_holding" // the goal holds, waiting out hold_events
+	EventGoalLost    EventType = "goal_lost"    // the goal was lost during a hold; the session continues
 )
+
+// IsGoalEventType reports whether t is one of the goal lifecycle events.
+func IsGoalEventType(t EventType) bool {
+	switch t {
+	case EventGoalReached, EventGoalHolding, EventGoalLost:
+		return true
+	}
+	return false
+}
 
 // KnownEventType reports whether t is a recognized event type.
 func KnownEventType(t EventType) bool {
@@ -104,7 +118,8 @@ func KnownEventType(t EventType) bool {
 	case EventMessage, EventPrivateNote, EventPrivateNoteStub,
 		EventPrivateWhisper, EventPrivateWhisperStub,
 		EventPrivateNoteSent, EventPrivateWhisperSent,
-		EventStateChange, EventIntervention, EventLifecycle:
+		EventStateChange, EventIntervention, EventLifecycle,
+		EventGoalReached, EventGoalHolding, EventGoalLost:
 		return true
 	}
 	return false

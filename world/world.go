@@ -61,6 +61,11 @@ type SessionConfig struct {
 	// start, so runs are independent and comparable (R5.1).
 	Carryover         bool              `json:"carryover,omitempty"`
 	CarryoverVersions map[string]string `json:"carryover_versions,omitempty"`
+	// Goal is the optional goal-based ending condition (amendment A-09):
+	// nil when no goal is configured — such a session behaves exactly as
+	// before (endless, or ended by the R5.6 caps). A session without a
+	// goal writes no "goal" field.
+	Goal *types.GoalConfig `json:"goal,omitempty"`
 }
 
 // BootstrapOptions describes a session to create or resume.
@@ -79,6 +84,11 @@ type BootstrapOptions struct {
 	// Carryover opts the session into cross-session memory (M4); only
 	// applies to a NEW session (resumes read the durable config).
 	Carryover bool
+	// Goal is the unresolved goal input for a NEW session; it is
+	// resolved (endorsements, defaults) against the agent list at
+	// creation. On resume the stored goal is authoritative and this is
+	// ignored.
+	Goal *types.GoalInput
 }
 
 // BootstrapSession creates or resumes a session: it opens the filesystem
@@ -117,6 +127,11 @@ func BootstrapSession(ctx context.Context, opts BootstrapOptions, q queue.Queue)
 		if cfg.SessionID == "" {
 			cfg.SessionID = opts.SessionID
 		}
+		if cfg.Goal != nil {
+			if err := types.ValidateGoalConfig(cfg.Goal, cfg.Agents); err != nil {
+				return nil, false, err
+			}
+		}
 		hub, err := newHub(ctx, cfg, opts.DataDir, store, records, q)
 		if err != nil {
 			return nil, false, err
@@ -144,6 +159,13 @@ func BootstrapSession(ctx context.Context, opts BootstrapOptions, q queue.Queue)
 	}
 	cfg.PromptBudget = opts.PromptBudget
 	cfg.Carryover = opts.Carryover
+	if opts.Goal != nil {
+		goal, err := opts.Goal.Resolve(opts.Agents)
+		if err != nil {
+			return nil, false, err
+		}
+		cfg.Goal = &goal
+	}
 	if opts.Carryover {
 		cfg.CarryoverVersions = map[string]string{}
 		if dr := asDataRecords(store); dr != nil {
@@ -321,6 +343,11 @@ func validateConfig(cfg *SessionConfig) error {
 	}
 	if cfg.SessionState == "" {
 		cfg.SessionState = types.SessionRunning
+	}
+	if cfg.Goal != nil {
+		if err := types.ValidateGoalConfig(cfg.Goal, cfg.Agents); err != nil {
+			return err
+		}
 	}
 	return nil
 }

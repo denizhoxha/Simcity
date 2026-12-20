@@ -77,6 +77,20 @@ type LifecyclePayload struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// GoalEventPayload is the payload of the goal lifecycle events
+// (goal_reached / goal_holding / goal_lost, amendment A-09): the goal
+// key, the satisfying value, the endorsing agents and the state sequence
+// that anchored the evaluation.
+type GoalEventPayload struct {
+	Key        string          `json:"key"`
+	Value      json.RawMessage `json:"value"`
+	Endorsers  []string        `json:"endorsers,omitempty"`
+	StateSeq   int64           `json:"state_seq"`
+	Needed     int             `json:"needed,omitempty"`
+	HoldEvents int             `json:"hold_events,omitempty"`
+	Causation  Causation       `json:"causation,omitempty"`
+}
+
 // Decode helpers. They enforce the versioned-schema rule (R6.6): an
 // unknown schema version is an explicit error, never a silent reinterpret.
 
@@ -118,6 +132,12 @@ func DecodeIntervention(p json.RawMessage) (InterventionPayload, error) {
 
 func DecodeLifecycle(p json.RawMessage) (LifecyclePayload, error) {
 	var v LifecyclePayload
+	err := json.Unmarshal(p, &v)
+	return v, err
+}
+
+func DecodeGoalEvent(p json.RawMessage) (GoalEventPayload, error) {
+	var v GoalEventPayload
 	err := json.Unmarshal(p, &v)
 	return v, err
 }

@@ -53,6 +53,9 @@ func main() {
 		probeTotal     = flag.Int("probe-total-tokens", 0, "probe: override the prompt budget total (0 = session config); observer experiment for M1 selection")
 		probeLLM       = flag.Bool("probe-llm", false, "probe: also score with the LLM endpoint (-llm-url)")
 		consAbove      = flag.Int("consolidate-above", 0, "new sessions only: override the in-cycle consolidation trigger (tokens; 0 = default 1500); observer experiment for M2 supersession")
+		goalFlag       = flag.String("goal", "", "optional session goal, simple form 'key=value' (string value): the session ends when the goal holds (amendment A-09)")
+		goalFile       = flag.String("goal-file", "", "optional session goal from a JSON file (full object; -goal and -goal-file are mutually exclusive)")
+		goalEndorse    = flag.String("goal-endorsements", "", "goal endorsements: N | all | majority (default: majority when a goal is set)")
 	)
 	flag.Parse()
 
@@ -146,6 +149,39 @@ func main() {
 		pb := agents.DefaultPromptBudget()
 		pb.ConsolidateAbove = *consAbove
 		cfg.PromptBudget = pb
+	}
+
+	// Goal-based ending (amendment A-09): flags for NEW sessions only; on
+	// resume the stored goal is authoritative (the runner logs this).
+	if *goalFlag != "" && *goalFile != "" {
+		log.Fatalf("corridor: use -goal or -goal-file, not both")
+	}
+	if *goalFlag != "" || *goalFile != "" {
+		var input types.GoalInput
+		if *goalFlag != "" {
+			key, value, ok := strings.Cut(*goalFlag, "=")
+			if !ok || key == "" || value == "" {
+				log.Fatalf("corridor: -goal wants 'key=value' (simple form, string value)")
+			}
+			input = types.SimpleGoal(key, value)
+		} else {
+			data, rerr := os.ReadFile(*goalFile)
+			if rerr != nil {
+				log.Fatalf("corridor: read -goal-file: %v", rerr)
+			}
+			input, err = types.ParseGoalInput(data)
+			if err != nil {
+				log.Fatalf("corridor: %v", err)
+			}
+		}
+		if *goalEndorse != "" {
+			input.EndorsementsSpec = *goalEndorse
+			input.EndorsementsNum = 0
+		}
+		cfg.Goal = &input
+	}
+	if *goalEndorse != "" && cfg.Goal == nil && *sessionID == "" {
+		log.Fatalf("corridor: -goal-endorsements requires -goal or -goal-file")
 	}
 
 	runner, err := agents.NewRunner(ctx, cfg)

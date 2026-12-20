@@ -130,6 +130,12 @@ type RunnerConfig struct {
 	// agents. Zero -> DefaultEndPassTimeout.
 	EndPassTimeout time.Duration
 
+	// Goal is the optional goal-based ending condition (amendment A-09):
+	// nil = no goal (the session behaves exactly as before). Unresolved;
+	// it is resolved against the agent list for a NEW session. On resume
+	// the durable session config is authoritative and this is ignored.
+	Goal *types.GoalInput
+
 	// FaultHook is a test seam for crash-recovery tests (R3.6, T5/T6):
 	// it is invoked at lifecycle points; returning an error simulates a
 	// crash at that point. Production code never sets it.
@@ -209,12 +215,27 @@ func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 		ModelSettings:  cfg.ModelSettings,
 		PromptVersion:  PromptVersion,
 		PromptBudget:   cfg.PromptBudget,
+		Goal:           cfg.Goal,
 	}
 	// On resume, the durable session config is authoritative; these options
 	// only apply to a newly created session.
 	hub, created, err := world.BootstrapSession(ctx, opts, q)
 	if err != nil {
 		return nil, err
+	}
+
+	// Goal-based ending (amendment A-09): startup log — the resolved goal
+	// in one line, the flags-ignored note on resume, and the owner's
+	// warning when a goal is set with no cap of any kind (decision 6).
+	if !created && cfg.Goal != nil {
+		log.Printf("corridor: session %s resumed; the stored goal is authoritative — goal flags are ignored", hub.SessionID())
+	}
+	if goal := hub.Config().Goal; goal != nil {
+		log.Printf("corridor: session %s goal: %s", hub.SessionID(), goalSummary(goal))
+		b := hub.Config().Budgets
+		if b.MaxLLMCalls <= 0 && b.MaxTokens <= 0 && b.MaxCostUSD <= 0 && b.MaxWallClockSec <= 0 {
+			log.Printf("corridor: WARNING session %s has a goal and no budget cap: if the agents never reach the goal, nothing stops the run", hub.SessionID())
+		}
 	}
 
 	// Session-end pass reserve (issue #3, extension of R5.6): decision
@@ -729,4 +750,10 @@ func LoadPersonas(dir string) (map[string]*types.Persona, error) {
 		return nil, fmt.Errorf("agents: no personas found under %s", dir)
 	}
 	return out, nil
+}
+
+// goalSummary renders the resolved goal in one line for the startup log.
+func goalSummary(g *types.GoalConfig) string {
+	return fmt.Sprintf("%s; endorsements %d; hold_events %d; closing_turns %d; visible %v",
+		g.ConditionText(), g.Endorsements, g.HoldEvents, g.ClosingTurns, g.Visible)
 }
