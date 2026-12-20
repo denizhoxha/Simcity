@@ -41,22 +41,70 @@ reaches only its own memory (R2.7):
 - **M0 — private history in the prompt.** Each agent's prompt carries the
   private exchanges it is party to (received and sent), labelled by origin.
 - **M1 — budget-driven retrieval.** The prompt is assembled under a token
-  budget (config recorded in `session.json`) with fixed section shares; the public digest is selected deterministically by
-  `w_recency·recency + w_relevance·relevance + w_salience·salience`, and the
-  probe below measures recall before/after.
+  budget (see *Prompt budget* below). When a section's history does not fit,
+  candidates are ranked deterministically by
+  `w_recency·recency + w_relevance·relevance + w_salience·salience`.
+  Selection is **coverage before depth**: every private message the agent
+  received or sent, and every public message that addresses it by name, gets
+  at least a marked 240-character excerpt (`[excerpt, full text omitted]`);
+  the best-ranked ones are then upgraded to full text. Name matching is
+  word-based and rune-aware, so "Andreas —" and "Babler's" both address
+  Andreas Babler.
 - **M2 — bounded consolidation.** When the prompt overflows, one bounded LLM
-  pass distills raw events into the agent's own memory index
-  (`<session>/memory/<agent>/index.jsonl`), with provenance to the source
-  events and a resume point; notes render under *"Your own notes (may be
-  wrong)"*. A single pass also runs at session end.
+  pass distills the oldest unsummarised raw events into the agent's own
+  memory index (`<session>/memory/<agent>/index.jsonl`): a summary of at most
+  600 characters whose provenance must cite events from that window. The
+  model is shown the agent's current notes and may **supersede** one; a
+  superseded note is hidden from the prompt but never deleted. Notes render
+  under *"Your own notes (may be wrong)"*. One more pass runs for every
+  non-failed agent at session end (see *Budgets and the session-end pass*).
 - **M3 — origin labels.** Every prompt item is labelled `witnessed`
   (raw event — it records what was *said*, not that it is *true*),
   `ratified` (committed state), or `inferred` (model-produced memory).
-- **M4 — carryover memory (opt-in, off by default).** `-carryover` distills
-  each agent's session-end note into a cross-session file
-  (`<data-dir>/memory/<agent>/carryover.jsonl`); the next session renders it
-  only in the owning agent's prompt, labelled `[inferred]`, and records the
+- **M4 — carryover memory (opt-in, off by default).** With `-carryover`,
+  the session-end pass makes one distillation call per agent over its
+  current notes and appends one entry covering the whole session to
+  `<data-dir>/memory/<agent>/carryover.jsonl` (fallback when the call is
+  refused or invalid: the agent's newest note). The next session renders the
+  entries newest-first, only in the owning agent's prompt, labelled
+  `[inferred]`, within the configured `carryover_cap`, and records the
   starting file version so runs stay comparable (R5.1).
+
+### Prompt budget
+
+The budget is the estimated size of one agent prompt (system plus user
+prompt; tokens are estimated as characters / 4). The system prompt, topic,
+world state and the new events since the agent's last cycle are always
+included. The remainder is split into shares:
+
+| Section | Share |
+|---|---|
+| Private exchanges (received and sent) | 30% |
+| Public conversation | 45% |
+| The agent's own notes | 15% |
+| Carryover | 10%, capped at 500 tokens |
+
+A section that needs less than its share releases the rest to private,
+public and notes, in that order, so the whole budget is used. The default
+total is **16,000 tokens**. The config is recorded in `session.json` when a
+session is created (`prompt_budget`), and a resumed session keeps its
+recorded value. In-cycle consolidation starts when the overflow passes
+`consolidate_above` (default 1,500 tokens). The agent system prompt asks for
+short messages (public under about 120 words, private under about 80);
+message length drives recall more than any weight.
+
+### Budgets and the session-end pass
+
+`-max-llm-calls`, `-max-tokens`, `-max-cost` and `-max-wall-clock` are hard
+session caps; all default to 0 (unlimited). When a call cap is set, part of
+it is reserved for the session-end pass: one call per agent, two with
+`-carryover`, never more than a quarter of the cap. The startup log states
+the reserve and what remains for decision calls. End-pass calls make one
+attempt each; an invalid answer is counted, not retried. Agents the reserve
+cannot serve are counted as skipped. A session that ends on the token, cost
+or wall-clock cap gets no end pass. Every outcome is visible in
+`metrics.json` (`end_pass_ran`, `end_pass_nothing_to_do`,
+`end_pass_skipped_budget`, `end_pass_failed`, `end_pass_timeout`).
 
 An **offline recall probe** (observer-run, not part of a session) scores how
 much relevant private history a prompt actually retains, before and after the
@@ -66,12 +114,22 @@ memory changes:
 ./corridor -probe <session-id> -probe-agent <name> [-probe-position <seq>] [-probe-legacy] [-probe-total-tokens <n>] [-probe-llm]
 ```
 
-It writes `artifacts/recall_probe_<agent>_<mode>.json`; `-probe-legacy`
+It writes `artifacts/recall_probe_<agent>_<mode>.json`. For received
+private, sent private and public-addressed messages it reports how many are
+present as **full text**, as an **excerpt**, or **missing**, plus a
+`budget_breakdown` (per section: demand, allocated, used for full text, used
+for excerpts, left over) taken from the same code path the live cycle uses.
+`-probe-total-tokens` changes only the total for the measurement.
+`-probe-llm` additionally asks the model for the first sentence of each
+private message, identified by its stream and sequence reference, and
+classifies the answers as correct, wrong, unknown or error. `-probe-legacy`
 rebuilds the pre-memory prompt for the baseline.
 
 The session metrics artifact additionally reports `memory_entries_total`,
 `memory_consolidations`, `memory_supersessions`, `consolidation_tokens`,
-`carryover_entries_appended`, `retrieval_candidates`, `retrieval_selected`
+`consolidation_latency_p50_ms`/`_p95_ms`, `carryover_entries_appended`,
+`carryover_distilled`, `carryover_fallback`, `carryover_render_omitted`,
+`retrieval_candidates`, `retrieval_selected`, the `end_pass_*` counters
 and a descriptive `private_text_leaks` count (public messages that reproduce
 received private text — measured, never blocked). See
 `local-docs/spec_amendment_memory.md` for the deviations this build records.
@@ -114,7 +172,12 @@ Useful flags:
 | `-private` | enable the note/whisper channel (default on) |
 | `-carryover` | opt into cross-session carryover memory (M4, default off) |
 | `-probe`, `-probe-agent` | offline recall probe against an existing session |
-| `-max-llm-calls`, `-max-wall-clock` | session budgets; exhaustion ends the session durably |
+| `-probe-position`, `-probe-total-tokens`, `-probe-llm`, `-probe-legacy` | probe options (see *Agent memory*) |
+| `-max-llm-calls`, `-max-tokens`, `-max-cost`, `-max-wall-clock` | session caps, 0 = unlimited; exhaustion ends the session durably |
+| `-consolidate-above` | new sessions only: in-cycle consolidation trigger in tokens (default 1500) |
+| `-conflict-policy` | world-state conflict policy, `lww` (default) or `reject` |
+| `-llm-key-env` | name of the environment variable holding the endpoint API key |
+| `-temperature`, `-max-repair` | sampling temperature (0.7); repair attempts on invalid model output (3) |
 | `-session-id` | resume an existing session instead of creating one |
 
 Everything lands under `-data-dir` (default `corridor-data/<session>/`):
@@ -139,5 +202,8 @@ go build ./... && go vet ./... && go test ./... -race && gofmt -l .
 The suite includes the T8 privacy regressions (private text appears only
 under the party's streams and in the party's prompts — never in the public
 log, transcript or any other agent's prompt), the origin-label and
-consolidation/carryover isolation regressions, and the persona-load tests
-that make whispering deterministic-by-design rather than luck.
+consolidation/carryover isolation regressions, supersession and
+provenance-window validation, the session-end pass and reserve accounting,
+budget redistribution and excerpt determinism (same input, identical prompt
+bytes), and the persona-load tests that make whispering
+deterministic-by-design rather than luck.
