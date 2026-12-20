@@ -202,6 +202,34 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	}
 	head.WriteByte('\n')
 
+	// --- session goal section (amendment A-09): a fixed section like the
+	//     world state — never truncated, labelled ratified, counted in the
+	//     fixed-section budget. Rendered ONLY when a goal is configured
+	//     and visible: a session without a goal keeps a byte-identical
+	//     prompt, and a hidden goal mentions nothing of the mechanics.
+	if g := a.hub.Config().Goal; g != nil && g.Visible {
+		prog := a.hub.GoalProgress()
+		head.WriteString("## Session goal\n")
+		cond := goalConditionSentence(g)
+		if g.Endorsements > 1 {
+			cond += fmt.Sprintf(" and %d participants have endorsed the same value by setting `%s/endorse/<your name>`", g.Endorsements, g.Key)
+		}
+		cond += "."
+		head.WriteString(labelLine(types.OriginRatified, "- "+cond) + "\n")
+		progLine := ""
+		if len(prog.Value) == 0 {
+			progLine = fmt.Sprintf("Current: %s has no value yet (0 of %d endorsed).", g.Key, g.Endorsements)
+		} else {
+			who := "nobody"
+			if len(prog.Endorsers) > 0 {
+				who = strings.Join(prog.Endorsers, ", ")
+			}
+			progLine = fmt.Sprintf("Current: %s = %s; endorsed by %s (%d of %d).", g.Key, string(prog.Value), who, len(prog.Endorsers), g.Endorsements)
+		}
+		head.WriteString(labelLine(types.OriginRatified, "- "+progLine) + "\n")
+		head.WriteByte('\n')
+	}
+
 	// --- new events since the last cycle (never truncated, with one
 	//     documented fallback: M1 selection if they alone exceed the
 	//     window; design section 5) -----------------------------------------
@@ -450,6 +478,23 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		}
 	}
 	return b.String()
+}
+
+// goalConditionSentence renders the goal condition in plain words for
+// the prompt section.
+func goalConditionSentence(g *types.GoalConfig) string {
+	switch {
+	case g.Exists:
+		return fmt.Sprintf("The session ends when `%s` has any value", g.Key)
+	case len(g.OneOf) > 0:
+		parts := make([]string, 0, len(g.OneOf))
+		for _, v := range g.OneOf {
+			parts = append(parts, string(v))
+		}
+		return fmt.Sprintf("The session ends when `%s` is one of [%s]", g.Key, strings.Join(parts, ", "))
+	default:
+		return fmt.Sprintf("The session ends when `%s` equals %s", g.Key, string(g.Equals))
+	}
 }
 
 // leftover returns the tokens of an allocation that neither full text nor

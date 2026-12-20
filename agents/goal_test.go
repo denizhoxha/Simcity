@@ -16,15 +16,17 @@ import (
 // goalTestBackend is a deterministic scripted backend for the goal tests:
 // decide() sees the call number and the user prompt and picks the action.
 type goalTestBackend struct {
-	mu     sync.Mutex
-	calls  int
-	decide func(calls int, user string) string
+	mu      sync.Mutex
+	calls   int
+	prompts []string
+	decide  func(calls int, user string) string
 }
 
 func (b *goalTestBackend) Complete(ctx context.Context, system, user string) (*llm.Result, error) {
 	b.mu.Lock()
 	b.calls++
 	n := b.calls
+	b.prompts = append(b.prompts, user)
 	b.mu.Unlock()
 	content := b.decide(n, user)
 	in := len(system)/4 + len(user)/4
@@ -42,6 +44,12 @@ func (b *goalTestBackend) CallCount() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.calls
+}
+
+func (b *goalTestBackend) Prompts() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.prompts...)
 }
 
 // decisionCalls2 counts the non-consolidation calls of a goalTestBackend.
@@ -353,4 +361,112 @@ func goalEventCount(t *testing.T, r *agents.Runner) int {
 		}
 	}
 	return n
+}
+
+// TestGoalPromptSection: the visible goal is a fixed prompt section —
+// condition in plain words, the endorsement mechanics only when
+// endorsements > 1, and the current progress. A hidden goal leaves no
+// trace in any prompt.
+func TestGoalPromptSection(t *testing.T) {
+	dir := t.TempDir()
+	zero := 0
+	goal := types.GoalInput{
+		Key:              "decision",
+		OneOf:            []json.RawMessage{json.RawMessage(`"province"`), json.RawMessage(`"all-at-once"`)},
+		EndorsementsSpec: "all",
+		ClosingTurns:     &zero,
+	}
+	ada := waitForeverBackend()
+	bo := waitForeverBackend()
+	r := newRunner(t, dir, testRunnerOpts{
+		agents:   []string{"Ada", "Bo"},
+		backends: map[string]llm.Backend{"Ada": ada, "Bo": bo},
+		goal:     &goal,
+	})
+	runDone := make(chan error, 1)
+	go func() { runDone <- r.Run(context.Background()) }()
+	waitFor(t, 15*time.Second, "first prompts", func() bool { return ada.CallCount() >= 1 })
+	time.Sleep(100 * time.Millisecond) // let Bo's first cycle land
+	r.RequestShutdown()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("shutdown hung")
+	}
+	prompts := append(ada.Prompts(), bo.Prompts()...)
+	found := false
+	for _, p := range prompts {
+		if strings.Contains(p, "## Session goal") {
+			found = true
+			if !strings.Contains(p, "The session ends when `decision` is one of [\"province\", \"all-at-once\"] and 2 participants have endorsed the same value by setting `decision/endorse/<your name>`.") {
+				t.Errorf("condition sentence missing or wrong:\n%s", p)
+			}
+			if !strings.Contains(p, "Current: decision has no value yet (0 of 2 endorsed).") {
+				t.Errorf("progress line missing:\n%s", p)
+			}
+			if !strings.Contains(p, "[ratified]") {
+				t.Errorf("goal section not labelled ratified")
+			}
+			break
+		}
+	}
+	if !found {
+		t.Fatal("no prompt contains the Session goal section")
+	}
+}
+
+// The visible simple form: the section is present, the mechanics are not.
+func TestGoalPromptSimpleForm(t *testing.T) {
+	dir := t.TempDir()
+	zero := 0
+	goal := types.GoalInput{Key: "decision", Equals: json.RawMessage(`"ratified"`), EndorsementsSpec: "1", ClosingTurns: &zero}
+	ada := waitForeverBackend()
+	r := newRunner(t, dir, testRunnerOpts{
+		agents:   []string{"Ada", "Bo"},
+		backends: map[string]llm.Backend{"Ada": ada, "Bo": waitForeverBackend()},
+		goal:     &goal,
+	})
+	runDone := make(chan error, 1)
+	go func() { runDone <- r.Run(context.Background()) }()
+	waitFor(t, 15*time.Second, "first prompt", func() bool { return ada.CallCount() >= 1 })
+	r.RequestShutdown()
+	<-runDone
+	prompts := ada.Prompts()
+	if len(prompts) == 0 || !strings.Contains(prompts[0], "## Session goal") {
+		t.Fatal("simple-form goal section missing")
+	}
+	if !strings.Contains(prompts[0], "The session ends when `decision` equals \"ratified\".") {
+		t.Fatalf("simple-form sentence missing:\n%s", prompts[0])
+	}
+	if strings.Contains(prompts[0], "/endorse/") {
+		t.Fatalf("simple form mentions the endorsement mechanics:\n%s", prompts[0])
+	}
+}
+
+// visible: false: no section and no mention of the endorsement mechanics
+// anywhere in the prompt.
+func TestGoalPromptInvisible(t *testing.T) {
+	dir := t.TempDir()
+	vis := false
+	zero := 0
+	goal := types.GoalInput{Key: "decision", Exists: true, EndorsementsSpec: "1", Visible: &vis, ClosingTurns: &zero}
+	ada := waitForeverBackend()
+	r := newRunner(t, dir, testRunnerOpts{
+		agents:   []string{"Ada", "Bo"},
+		backends: map[string]llm.Backend{"Ada": ada, "Bo": waitForeverBackend()},
+		goal:     &goal,
+	})
+	runDone := make(chan error, 1)
+	go func() { runDone <- r.Run(context.Background()) }()
+	waitFor(t, 15*time.Second, "first prompt", func() bool { return ada.CallCount() >= 1 })
+	r.RequestShutdown()
+	<-runDone
+	for _, p := range ada.Prompts() {
+		if strings.Contains(p, "Session goal") || strings.Contains(p, "/endorse/") || strings.Contains(strings.ToLower(p), "endors") {
+			t.Fatalf("hidden goal left a trace in the prompt:\n%s", p)
+		}
+	}
 }
