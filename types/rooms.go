@@ -163,17 +163,23 @@ func (c *RoomsConfig) SharesRoomWith(a, b string) (string, bool) {
 			}
 		}
 	}
-	for _, r := range c.Rooms { // sorted enough: declaration order, deterministic
+	var shared []string
+	for _, r := range c.Rooms {
 		if !inB[r.ID] {
 			continue
 		}
 		for _, m := range r.Members {
 			if m == a {
-				return r.ID, true
+				shared = append(shared, r.ID)
+				break
 			}
 		}
 	}
-	return "", false
+	if len(shared) == 0 {
+		return "", false
+	}
+	sort.Strings(shared)
+	return shared[0], true
 }
 
 // AllowPrivateAcrossRooms reports whether private notes and whispers are

@@ -17,6 +17,12 @@ import (
 // is returned, not fatal, so rejection tests can assert on it.
 func bootstrapRooms(t *testing.T, rooms *types.RoomsConfig, agents ...string) (*world.Hub, string, error) {
 	t.Helper()
+	return bootstrapRoomsPrivate(t, rooms, agents...)
+}
+
+// bootstrapRoomsPrivate is bootstrapRooms with the private channel on.
+func bootstrapRoomsPrivate(t *testing.T, rooms *types.RoomsConfig, agents ...string) (*world.Hub, string, error) {
+	t.Helper()
 	dir := t.TempDir()
 	q := queue.New()
 	opts := world.BootstrapOptions{
@@ -25,6 +31,7 @@ func bootstrapRooms(t *testing.T, rooms *types.RoomsConfig, agents ...string) (*
 		Agents:         agents,
 		ConflictPolicy: world.PolicyLWW,
 		PromptVersion:  "test-v1",
+		PrivateChannel: true,
 		Rooms:          rooms,
 	}
 	hub, created, err := world.BootstrapSession(context.Background(), opts, q)

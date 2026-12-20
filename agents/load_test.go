@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"corridor/agents"
 	"corridor/llm"
 	"corridor/types"
 )
@@ -122,12 +123,17 @@ func TestSessionLoad(t *testing.T) {
 		names[i] = fmt.Sprintf("Load%04d", i)
 		backends[names[i]] = &loadBackend{name: names[i], messages: messages}
 	}
+	// In-cycle consolidation is off for the harness: its extra backend
+	// calls would consume the scripted answers and blur the workload.
+	pb := agents.DefaultPromptBudget()
+	pb.ConsolidateAbove = 1 << 30
 	dir := t.TempDir()
 	r := newRunner(t, dir, testRunnerOpts{
 		agents:       names,
 		backends:     backends,
 		private:      true,
 		retryBackoff: time.Millisecond,
+		promptBudget: &pb,
 	})
 	target := n * messages
 	t.Logf("load harness: %d agents x %d messages (target %d public messages)", n, messages, target)

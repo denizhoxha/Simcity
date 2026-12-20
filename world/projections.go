@@ -65,6 +65,14 @@ func BuildTranscript(events []types.Event) string {
 	return b.String()
 }
 
+// roomTranscriptPath returns the projection path of one room's
+// transcript: projections/rooms/<room>/conversation.md. The lobby keeps
+// its transcript at projections/public/conversation.md.
+func (h *Hub) roomTranscriptPath(roomID string) string {
+	base := filepath.Join(h.dataDir, h.cfg.SessionID, "projections", "rooms", roomID)
+	return filepath.Join(base, "conversation.md")
+}
+
 // updateProjections incrementally maintains projections after a commit.
 // Caller must hold h.mu.
 func (h *Hub) updateProjections(ev types.Event) {
@@ -72,6 +80,14 @@ func (h *Hub) updateProjections(ev types.Event) {
 	switch {
 	case ev.EventType == types.EventStateChange:
 		h.writeStateProjection(statePath)
+	case types.IsRoom(ev.StreamID):
+		// Room events go to their own room transcript, never to the
+		// lobby's.
+		if roomID, ok := types.RoomIDFromStream(ev.StreamID); ok {
+			if line, ok := RenderTranscriptLine(ev); ok {
+				appendLine(h.roomTranscriptPath(roomID), line)
+			}
+		}
 	default:
 		if line, ok := RenderTranscriptLine(ev); ok {
 			appendLine(transcriptPath, line)
@@ -140,6 +156,21 @@ func (h *Hub) RebuildProjections(ctx context.Context) error {
 	}
 	if err := os.WriteFile(transcriptPath, []byte(BuildTranscript(public)), 0o644); err != nil {
 		return err
+	}
+
+	// One transcript per room, rebuilt from the room's durable events.
+	for _, stream := range h.roomStreams() {
+		roomID, _ := types.RoomIDFromStream(stream)
+		evs, err := h.listStream(ctx, stream, 0, 0)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(h.roomTranscriptPath(roomID)), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(h.roomTranscriptPath(roomID), []byte(BuildTranscript(evs)), 0o644); err != nil {
+			return err
+		}
 	}
 
 	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {

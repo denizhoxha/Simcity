@@ -191,6 +191,14 @@ func (a *Agent) cycle(ctx context.Context) error {
 			valErrors = append(valErrors, perr.Error())
 			continue
 		}
+		if rerr := a.resolveSayRoom(act, res); rerr != nil {
+			// An unresolvable room choice is rejected with the agent's
+			// rooms listed, so the repair loop can ask for an explicit
+			// room.
+			h.RecordValidationRetry()
+			valErrors = append(valErrors, rerr.Error())
+			continue
+		}
 		if verr := h.ValidateAction(a.id, *act); verr != nil {
 			h.RecordValidationRetry()
 			valErrors = append(valErrors, verr.Error())
@@ -426,6 +434,31 @@ func parseAction(content string) (*types.Action, error) {
 		return nil, fmt.Errorf("response is not a JSON action object (%v)", err)
 	}
 	return &a, nil
+}
+
+// resolveSayRoom fills the room of a room-less say: the room whose
+// event triggered the cycle when that is unambiguous, otherwise the
+// agent's only room. An ambiguous choice (several rooms, no triggering
+// room event) is reported so the cycle rejects the action with the
+// agent's rooms listed. Sessions without a rooms declaration keep the
+// shared lobby and need no argument.
+func (a *Agent) resolveSayRoom(act *types.Action, res *world.ReadResult) error {
+	if act.Action != types.ActionSay || act.Room != "" {
+		return nil
+	}
+	var trig []types.Event
+	for _, evs := range res.Batches {
+		trig = append(trig, evs...)
+	}
+	choice := a.hub.ResolveSayRoom(a.id, trig)
+	if choice.Room != "" {
+		act.Room = choice.Room
+		return nil
+	}
+	if choice.Ambiguous {
+		return fmt.Errorf("say needs a room: you are in rooms %s; set \"room\" to one of them", strings.Join(choice.Rooms, ", "))
+	}
+	return nil
 }
 
 // cursorRanges derives the per-stream processed ranges from a read result.
