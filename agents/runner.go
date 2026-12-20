@@ -68,9 +68,14 @@ func EndPassReserve(nAgents int, carryover bool, maxLLMCalls int) int {
 // DefaultPromptBudget is the prompt budget / retrieval scoring default
 // (design v2 sections 3/5): the shares are a starting guess to be tuned
 // with the recall probe, recorded in the session config at creation.
+// The total is 16000 by owner decision (2026-12-20): on the measured
+// 7-agent session 8000 left most addressed public messages as excerpts,
+// 16000 renders nearly everything as full text. A session keeps the
+// total recorded in its own config; only new sessions (and configs
+// written before the budget existed) get this default.
 func DefaultPromptBudget() types.PromptBudgetConfig {
 	return types.PromptBudgetConfig{
-		TotalTokens:         8000,
+		TotalTokens:         16000,
 		PrivateShare:        0.30,
 		PublicShare:         0.45,
 		NotesShare:          0.15,
