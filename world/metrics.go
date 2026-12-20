@@ -17,6 +17,7 @@ type Metrics struct {
 	mu sync.Mutex
 
 	commits           int
+	wakeSignalsSent   int
 	wakeLatMs         []float64
 	decisionLatMs     []float64
 	applyLatMs        []float64
@@ -75,7 +76,10 @@ type Metrics struct {
 
 // MetricsSnapshot is a point-in-time metrics report.
 type MetricsSnapshot struct {
-	Commits              int     `json:"commits"`
+	Commits int `json:"commits"`
+	// WakeSignalsSent counts wake-up signals dispatched (one per target
+	// per committed event). Additive to the metrics schema.
+	WakeSignalsSent      int     `json:"wake_signals_sent"`
 	LLMCalls             int     `json:"llm_calls"`
 	TokensIn             int     `json:"tokens_in"`
 	TokensOut            int     `json:"tokens_out"`
@@ -144,6 +148,13 @@ type MetricsSnapshot struct {
 func (m *Metrics) recordCommit() {
 	m.mu.Lock()
 	m.commits++
+	m.mu.Unlock()
+}
+
+// recordWakeSignals counts wake-up signals dispatched for one event.
+func (m *Metrics) recordWakeSignals(n int) {
+	m.mu.Lock()
+	m.wakeSignalsSent += n
 	m.mu.Unlock()
 }
 
@@ -396,6 +407,7 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 	}
 	return MetricsSnapshot{
 		Commits:                  m.commits,
+		WakeSignalsSent:          m.wakeSignalsSent,
 		LLMCalls:                 m.llmCalls,
 		TokensIn:                 m.tokensIn,
 		TokensOut:                m.tokensOut,

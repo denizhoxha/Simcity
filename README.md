@@ -31,6 +31,42 @@ A third immutable event — a **sender copy** under
 `events/private-sent/<sender>/` — lets the sender see its own text later; the
 public log still never carries content.
 
+## Rooms
+
+A session can partition its conversation into **rooms**: each room is a
+stream only its members read and write, and a message wakes only the room's
+members. Rooms are declared once, in a file passed with `-rooms-file` at
+session creation; the declaration is stored in the session and is
+authoritative on resume. A session without a rooms file has one shared room
+(the public stream) that every agent is in — everything else about such a
+session is unchanged.
+
+```json
+{
+  "max_members_per_room": 12,
+  "max_rooms_per_agent": 3,
+  "rooms": [
+    { "id": "lobby",   "members": [] },
+    { "id": "cabinet", "members": ["Chancellor", "Treasurer"] },
+    { "id": "security", "members": ["DefenseMinister", "ChiefOfStaff"] }
+  ]
+}
+```
+
+- A `say` names its room with `"room": "<id>"`. Omit it to speak in the room
+  of the events that woke you; an agent in several rooms with no triggering
+  room event must set it explicitly (the session rejects the ambiguous form).
+- A message in a room of k members wakes exactly k−1 agents: the members
+  except the speaker.
+- `note` and `whisper` reach an agent you share a room with; reaching anyone
+  else needs `"private_across_rooms": true`.
+- Two caps keep rooms meaningful: `max_members_per_room` (default 12) and
+  `max_rooms_per_agent` (default 3). Every agent must be in at least one
+  room.
+- The prompt shows one subsection per room the agent is in, headed by the
+  room's id and members; its budget share is divided among its rooms, with
+  the room that triggered the cycle getting at least half.
+
 ## Agent memory
 
 Agents remember, within and across sessions, under strict access
@@ -209,6 +245,7 @@ Useful flags:
 | `-personas` | persona directory (default `personas-at-crisis`) |
 | `-agents` | comma-separated subset of persona names to run |
 | `-private` | enable the note/whisper channel (default on) |
+| `-rooms-file` | new sessions only: static rooms declaration (see *Rooms*); the stored declaration wins on resume |
 | `-carryover` | cross-session carryover memory (default on; `-carryover=false` to disable) |
 | `-probe`, `-probe-agent` | offline recall probe against an existing session |
 | `-probe-position`, `-probe-total-tokens`, `-probe-llm`, `-probe-legacy` | probe options (see *Agent memory*) |
@@ -223,7 +260,8 @@ Useful flags:
 
 Everything lands under `-data-dir` (default `corridor-data/<session>/`):
 `events/` (public, state, interventions, `private/<recipient>/`,
-`private-sent/<sender>/`), `decisions/`, `checkpoints/`, `projections/`
+`private-sent/<sender>/`, and `rooms/<id>/` per room when a rooms
+declaration is in effect), `decisions/`, `checkpoints/`, `projections/`
 (public transcript, state snapshot, observer-only private index),
 `memory/<agent>/index.jsonl` (consolidated notes) and
 `artifacts/metrics.json` — including `actions_by_type`,

@@ -140,6 +140,11 @@ type RunnerConfig struct {
 	// the durable session config is authoritative and this is ignored.
 	Goal *types.GoalInput
 
+	// Rooms is the static room declaration for a NEW session; nil =
+	// one shared room (the lobby) with every agent a member. On resume
+	// the durable declaration is authoritative and this is ignored.
+	Rooms *types.RoomsConfig
+
 	// FaultHook is a test seam for crash-recovery tests:
 	// it is invoked at lifecycle points; returning an error simulates a
 	// crash at that point. Production code never sets it.
@@ -232,6 +237,7 @@ func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 		PromptVersion:  PromptVersion,
 		PromptBudget:   cfg.PromptBudget,
 		Goal:           cfg.Goal,
+		Rooms:          cfg.Rooms,
 	}
 	// On resume, the durable session config is authoritative; these options
 	// only apply to a newly created session.
@@ -245,6 +251,15 @@ func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 	// warning when a goal is set with no cap of any kind.
 	if !created && cfg.Goal != nil {
 		log.Printf("corridor: session %s resumed; the stored goal is authoritative — goal flags are ignored", hub.SessionID())
+	}
+
+	// Rooms: the stored declaration is authoritative on resume, and
+	// every room is logged once with its member count.
+	if !created && cfg.Rooms != nil {
+		log.Printf("corridor: session %s resumed; the stored rooms are authoritative — the rooms file is ignored", hub.SessionID())
+	}
+	for _, roomID := range hub.RoomIDs() {
+		log.Printf("corridor: session %s room %s: %d members", hub.SessionID(), roomID, len(hub.RoomMembers(roomID)))
 	}
 	if goal := hub.Config().Goal; goal != nil {
 		log.Printf("corridor: session %s goal: %s", hub.SessionID(), goalSummary(goal))

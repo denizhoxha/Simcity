@@ -18,19 +18,33 @@ const (
 	ActionStop        ActionType = "stop"
 )
 
+// ActionSchemaVersion is the current action schema version. Version 2
+// adds the optional "room" argument of say (the room a message is
+// spoken in); the version-1 form — every action without "room" — stays
+// valid and is still accepted.
+const ActionSchemaVersion = 2
+
+// AcceptableActionSchemaVersions lists the accepted action schema
+// versions: the old form is kept, never silently reinterpreted.
+var AcceptableActionSchemaVersions = []int{1, ActionSchemaVersion}
+
 // Action is the wire form an LLM must return:
 //
-//	{"schema_version":1,"action":"say","text":"..."}
-//	{"schema_version":1,"action":"note","to":"<agent>","text":"..."}
-//	{"schema_version":1,"action":"whisper","to":"<agent>","text":"..."}
-//	{"schema_version":1,"action":"change_state","key":"k","value":<any>}
-//	{"schema_version":1,"action":"wait","sleep_ms":0}
-//	{"schema_version":1,"action":"stop"}
+//	{"schema_version":2,"action":"say","text":"...","room":"cabinet"}
+//	{"schema_version":2,"action":"note","to":"<agent>","text":"..."}
+//	{"schema_version":2,"action":"whisper","to":"<agent>","text":"..."}
+//	{"schema_version":2,"action":"change_state","key":"k","value":<any>}
+//	{"schema_version":2,"action":"wait","sleep_ms":0}
+//	{"schema_version":2,"action":"stop"}
+//
+// The version-1 form (no "room" field) is still accepted; "room" is
+// optional on say and names the room the message is spoken in.
 type Action struct {
 	SchemaVersion int             `json:"schema_version"`
 	Action        ActionType      `json:"action"`
 	Text          string          `json:"text,omitempty"`     // say, note, whisper
 	To            string          `json:"to,omitempty"`       // note, whisper
+	Room          string          `json:"room,omitempty"`     // say: the room to speak in
 	Key           string          `json:"key,omitempty"`      // change_state
 	Value         json.RawMessage `json:"value,omitempty"`    // change_state
 	SleepMS       int64           `json:"sleep_ms,omitempty"` // wait (agent-controlled, SQ-02)

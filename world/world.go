@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +69,10 @@ type SessionConfig struct {
 	// before (endless, or ended by the caps). A session without a
 	// goal writes no "goal" field.
 	Goal *types.GoalConfig `json:"goal,omitempty"`
+	// Rooms is the static room declaration for a NEW session; nil means
+	// one shared room (the lobby) with every agent a member. Rooms never
+	// change during a session; on resume the stored declaration wins.
+	Rooms *types.RoomsConfig `json:"rooms,omitempty"`
 }
 
 // BootstrapOptions describes a session to create or resume.
@@ -90,6 +96,10 @@ type BootstrapOptions struct {
 	// creation. On resume the stored goal is authoritative and this is
 	// ignored.
 	Goal *types.GoalInput
+	// Rooms is the static room declaration for a NEW session; nil =
+	// one shared room with every agent a member. On resume the stored
+	// declaration is authoritative and this is ignored.
+	Rooms *types.RoomsConfig
 }
 
 // BootstrapSession creates or resumes a session: it opens the filesystem
@@ -160,6 +170,7 @@ func BootstrapSession(ctx context.Context, opts BootstrapOptions, q queue.Queue)
 	}
 	cfg.PromptBudget = opts.PromptBudget
 	cfg.Carryover = opts.Carryover
+	cfg.Rooms = opts.Rooms
 	if opts.Goal != nil {
 		goal, err := opts.Goal.Resolve(opts.Agents)
 		if err != nil {
@@ -223,8 +234,9 @@ type Hub struct {
 
 	mu             sync.Mutex // single serialized writer/mutator
 	streamSeq      map[types.StreamID]int64
-	eventSeq       map[string]int64 // event_id -> seq (identity dedup, conflict base)
-	eventCommit    map[string]int64 // event_id -> global commit order (cross-stream total order)
+	eventSeq       map[string]int64          // event_id -> seq (identity dedup, conflict base)
+	eventCommit    map[string]int64          // event_id -> global commit order (cross-stream total order)
+	eventStream    map[string]types.StreamID // event_id -> its stream (trigger-room routing)
 	commitCounter  int64
 	state          map[string]stateEntry
 	applied        map[string]struct{} // action_id -> applied (idempotency)
@@ -269,6 +281,7 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 		streamSeq:     map[types.StreamID]int64{},
 		eventSeq:      map[string]int64{},
 		eventCommit:   map[string]int64{},
+		eventStream:   map[string]types.StreamID{},
 		state:         map[string]stateEntry{},
 		applied:       map[string]struct{}{},
 		agentState:    map[string]types.AgentState{},
@@ -294,6 +307,7 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 					ev.SchemaVersion, stream, o.Seq, types.SchemaVersion)
 			}
 			h.eventSeq[ev.EventID] = o.Seq
+			h.eventStream[ev.EventID] = stream
 			if o.Seq >= next {
 				next = o.Seq + 1
 			}
@@ -417,6 +431,12 @@ func validateConfig(cfg *SessionConfig) error {
 			return err
 		}
 	}
+	if cfg.Rooms != nil {
+		cfg.Rooms.Normalize()
+		if err := types.ValidateRoomsConfig(cfg.Rooms, cfg.Agents); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -425,7 +445,90 @@ func (h *Hub) candidateStreams() []types.StreamID {
 	for _, a := range h.cfg.Agents {
 		streams = append(streams, types.PrivateStream(a), types.PrivateSentStream(a))
 	}
+	for _, s := range h.roomStreams() {
+		streams = append(streams, s)
+	}
 	return streams
+}
+
+// roomStreams returns the streams of the declared rooms other than the
+// lobby: the lobby is backed by the existing public stream.
+func (h *Hub) roomStreams() []types.StreamID {
+	if h.cfg.Rooms == nil {
+		return nil
+	}
+	var out []types.StreamID
+	for _, r := range h.cfg.Rooms.Rooms {
+		if r.ID == types.LobbyRoomID {
+			continue
+		}
+		out = append(out, types.RoomStream(r.ID))
+	}
+	return out
+}
+
+// streamForRoom maps a room id to its stream: the lobby is the public
+// stream, every other room has its own.
+func (h *Hub) streamForRoom(roomID string) types.StreamID {
+	if roomID == types.LobbyRoomID {
+		return types.StreamPublic
+	}
+	return types.RoomStream(roomID)
+}
+
+// RoomIDs returns the session's rooms. Without a rooms declaration the
+// single shared room "lobby" (the public stream) is reported.
+func (h *Hub) RoomIDs() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cfg.Rooms == nil {
+		return []string{types.LobbyRoomID}
+	}
+	return h.cfg.Rooms.SortedRoomIDs()
+}
+
+// RoomsForAgent returns the rooms an agent is in, sorted by id.
+// Without a rooms declaration every agent is in the lobby.
+func (h *Hub) RoomsForAgent(agentID string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cfg.Rooms == nil {
+		if h.agentExists(agentID) {
+			return []string{types.LobbyRoomID}
+		}
+		return nil
+	}
+	return h.cfg.Rooms.RoomsOfAgent(agentID)
+}
+
+// RoomMembers returns the members of one room (nil for an undeclared
+// room; an absent lobby has no members). Without a rooms declaration
+// every agent is a member of the lobby.
+func (h *Hub) RoomMembers(roomID string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cfg.Rooms == nil {
+		if roomID != types.LobbyRoomID {
+			return nil
+		}
+		return append([]string{}, h.cfg.Agents...)
+	}
+	return h.cfg.Rooms.MembersOf(roomID)
+}
+
+// SharesRoomWith reports the first room (by declaration) two agents are
+// both a member of. Without a rooms declaration all agents share the
+// lobby.
+func (h *Hub) SharesRoomWith(a, b string) (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cfg.Rooms == nil {
+		if h.agentExists(a) && h.agentExists(b) {
+			return types.LobbyRoomID, true
+		}
+		return "", false
+	}
+	return h.cfg.Rooms.SharesRoomWith(a, b)
 }
 
 func (h *Hub) agentExists(agentID string) bool {
@@ -505,6 +608,7 @@ func (h *Hub) commitLocked(ctx context.Context, ev types.Event, reason queue.Rea
 		return ev, false, err
 	}
 	h.eventSeq[ev.EventID] = seq
+	h.eventStream[ev.EventID] = ev.StreamID
 	h.commitCounter++
 	h.eventCommit[ev.EventID] = h.commitCounter
 	h.metrics.recordCommit()
@@ -588,6 +692,19 @@ func (h *Hub) dispatchWakesLocked(ev types.Event, reason queue.Reason) {
 		h.q.Mark(queue.WakeSignal{AgentID: a, Reason: reason})
 		h.wakeAt[a] = now
 	}
+	h.metrics.recordWakeSignals(len(targets))
+}
+
+// membersExcept returns the members without one agent (a nil-safe copy;
+// the input slice is never modified).
+func membersExcept(members []string, except string) []string {
+	out := make([]string, 0, len(members))
+	for _, m := range members {
+		if m != except {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
@@ -603,7 +720,22 @@ func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
 		return nil
 	case types.IsPrivateSent(ev.StreamID):
 		return nil // sender copies never wake anyone: the sender is mid-cycle
-	case ev.StreamID == types.StreamPublic, ev.StreamID == types.StreamInterventions:
+	case types.IsRoom(ev.StreamID):
+		// A room message wakes the room's members except the speaker:
+		// the speaker is mid-cycle and its own event must not wake it.
+		roomID, _ := types.RoomIDFromStream(ev.StreamID)
+		return membersExcept(h.cfg.Rooms.MembersOf(roomID), ev.Actor)
+	case ev.StreamID == types.StreamPublic:
+		if h.cfg.Rooms != nil {
+			// With a rooms declaration the public stream is the lobby:
+			// its messages wake the lobby's members only, and the
+			// speaker is mid-cycle (not woken by its own message).
+			return membersExcept(h.cfg.Rooms.MembersOf(types.LobbyRoomID), ev.Actor)
+		}
+		out := make([]string, len(h.cfg.Agents))
+		copy(out, h.cfg.Agents)
+		return out
+	case ev.StreamID == types.StreamInterventions:
 		out := make([]string, len(h.cfg.Agents))
 		copy(out, h.cfg.Agents)
 		return out
@@ -656,13 +788,44 @@ type ReadResult struct {
 
 // subscribedStreams returns the streams an agent is authorized to read
 // (access control is centralized here; agent code never touches
-// storage).
+// storage). With a rooms declaration the public stream (the lobby) is
+// readable only by the lobby's members, and each further room the agent
+// is in has its own stream; without one, the public stream is read by
+// every agent as before.
 func (h *Hub) subscribedStreams(agentID string) []types.StreamID {
-	streams := []types.StreamID{types.StreamPublic, types.StreamState, types.StreamInterventions}
+	var streams []types.StreamID
+	if h.cfg.Rooms != nil {
+		if h.isRoomMemberLocked(agentID, types.LobbyRoomID) {
+			streams = append(streams, types.StreamPublic)
+		}
+		for _, room := range h.cfg.Rooms.RoomsOfAgent(agentID) {
+			if room != types.LobbyRoomID {
+				streams = append(streams, types.RoomStream(room))
+			}
+		}
+	} else {
+		streams = append(streams, types.StreamPublic)
+	}
+	streams = append(streams, types.StreamState, types.StreamInterventions)
 	if h.agentExists(agentID) {
 		streams = append(streams, types.PrivateStream(agentID))
 	}
 	return streams
+}
+
+// isRoomMemberLocked reports whether an agent is a member of a room.
+// Without a rooms declaration every agent is a member of the lobby.
+// Caller must hold h.mu.
+func (h *Hub) isRoomMemberLocked(agentID, roomID string) bool {
+	if h.cfg.Rooms == nil {
+		return roomID == types.LobbyRoomID && h.agentExists(agentID)
+	}
+	for _, m := range h.cfg.Rooms.MembersOf(roomID) {
+		if m == agentID {
+			return true
+		}
+	}
+	return false
 }
 
 // ReadUnread returns the events after each of the agent's persisted
@@ -716,6 +879,36 @@ func (h *Hub) ListEventsAfter(ctx context.Context, agentID string, stream types.
 		if !ok || agentID != sender {
 			return nil, fmt.Errorf("world: agent %q is not authorized for %s", agentID, stream)
 		}
+	} else if types.IsRoom(stream) {
+		// A room stream is readable only by its members.
+		h.mu.Lock()
+		roomID, _ := types.RoomIDFromStream(stream)
+		ok := h.isRoomMemberLocked(agentID, roomID)
+		h.mu.Unlock()
+		if !ok {
+			return nil, fmt.Errorf("world: agent %q is not a member of the room behind %s", agentID, stream)
+		}
+	} else if types.IsRoom(stream) {
+		// A room stream is readable only by its members.
+		h.mu.Lock()
+		roomID, _ := types.RoomIDFromStream(stream)
+		ok := h.isRoomMemberLocked(agentID, roomID)
+		h.mu.Unlock()
+		if !ok {
+			return nil, fmt.Errorf("world: agent %q is not a member of the room behind %s", agentID, stream)
+		}
+	} else if stream == types.StreamPublic && agentID != "" {
+		// With a rooms declaration the public stream is the lobby: only
+		// its members may read it.
+		h.mu.Lock()
+		ok := h.cfg.Rooms == nil || h.isRoomMemberLocked(agentID, types.LobbyRoomID)
+		h.mu.Unlock()
+		if !ok {
+			return nil, fmt.Errorf("world: agent %q is not a member of the lobby", agentID)
+		}
+		if !h.agentExists(agentID) {
+			return nil, fmt.Errorf("world: unknown agent %q", agentID)
+		}
 	} else if agentID != "" && !h.agentExists(agentID) {
 		return nil, fmt.Errorf("world: unknown agent %q", agentID)
 	}
@@ -761,8 +954,8 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 	if !h.agentExists(agentID) {
 		return validationErr("unknown_agent", "agent %q is not part of this session", agentID)
 	}
-	if a.SchemaVersion != types.SchemaVersion {
-		return validationErr("schema_version", "schema_version must be %d", types.SchemaVersion)
+	if !slices.Contains(types.AcceptableActionSchemaVersions, a.SchemaVersion) {
+		return validationErr("schema_version", "schema_version must be %d (the version-1 form stays accepted)", types.ActionSchemaVersion)
 	}
 	switch a.Action {
 	case types.ActionSay:
@@ -771,6 +964,14 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 		}
 		if len(a.Text) > 8000 {
 			return validationErr("text", "say text exceeds 8000 characters")
+		}
+		if a.Room != "" {
+			if h.cfg.Rooms == nil {
+				return validationErr("room", "this session has one shared room; say takes no room argument")
+			}
+			if !h.isRoomMemberLocked(agentID, a.Room) {
+				return validationErr("permission", "agent %q is not a member of room %q", agentID, a.Room)
+			}
 		}
 	case types.ActionNote, types.ActionWhisper:
 		if !h.cfg.PrivateChannel {
@@ -790,6 +991,14 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 		}
 		if len(a.Text) > 4000 {
 			return validationErr("text", "%s text exceeds 4000 characters", a.Action)
+		}
+		// Notes and whispers are allowed only between agents who share
+		// at least one room, unless the session allows them across
+		// rooms.
+		if h.cfg.Rooms != nil && !h.cfg.Rooms.AllowPrivateAcrossRooms() {
+			if _, ok := h.cfg.Rooms.SharesRoomWith(agentID, a.To); !ok {
+				return validationErr("room", "%s is allowed only between agents who share a room; %q and %q share none", a.Action, agentID, a.To)
+			}
 		}
 	case types.ActionChangeState:
 		if h.goalClosing {
@@ -968,15 +1177,20 @@ func (h *Hub) ApplyDecision(ctx context.Context, d types.Decision) (ApplyOutcome
 	var err error
 	switch d.Action.Action {
 	case types.ActionSay:
-		var ev types.Event
-		ev, _, err = h.commitLocked(ctx, h.buildSayEvent(d), queue.ReasonEvent)
-		if err == nil {
-			outcome.Events = append(outcome.Events, ev)
-			// Descriptive leak count: a public
-			// message reproducing text from a private event the speaker
-			// RECEIVED is counted, never blocked (persona behaviour).
-			h.notePrivateTextLeakLocked(d.AgentID, d.Action.Text)
+		var say types.Event
+		var serr error
+		if say, serr = h.buildSayEvent(d); serr == nil {
+			var ev types.Event
+			ev, _, serr = h.commitLocked(ctx, say, queue.ReasonEvent)
+			if serr == nil {
+				outcome.Events = append(outcome.Events, ev)
+				// Descriptive leak count: a public
+				// message reproducing text from a private event the speaker
+				// RECEIVED is counted, never blocked (persona behaviour).
+				h.notePrivateTextLeakLocked(d.AgentID, d.Action.Text)
+			}
 		}
+		err = serr
 	case types.ActionNote, types.ActionWhisper:
 		// note/whisper committed private + public stub; wakes dispatched per event
 		err = h.commitPrivateLocked(ctx, d, &outcome)
@@ -1011,20 +1225,129 @@ func (h *Hub) ApplyDecision(ctx context.Context, d types.Decision) (ApplyOutcome
 	return outcome, nil
 }
 
-func (h *Hub) buildSayEvent(d types.Decision) types.Event {
+// buildSayEvent builds the public message event for a say action and
+// commits it to the room it is spoken in: the action's room when given
+// (re-checked here — access control is central), otherwise the room the
+// trigger events point at, otherwise the agent's only room. A say with
+// several rooms and no triggering room event is rejected.
+func (h *Hub) buildSayEvent(d types.Decision) (types.Event, error) {
+	roomID := d.Action.Room
+	if h.cfg.Rooms == nil {
+		if roomID != "" {
+			return types.Event{}, validationErr("room", "this session has one shared room; say takes no room argument")
+		}
+	} else {
+		if roomID != "" {
+			if !h.isRoomMemberLocked(d.AgentID, roomID) {
+				return types.Event{}, validationErr("permission", "agent %q is not a member of room %q", d.AgentID, roomID)
+			}
+		} else {
+			resolved, ok := h.resolveSayRoomLocked(d.AgentID, d.TriggerEvents)
+			if !ok {
+				rooms := h.cfg.Rooms.RoomsOfAgent(d.AgentID)
+				return types.Event{}, validationErr("room", "say needs a room: agent %q is in %s; set the room argument", d.AgentID, strings.Join(rooms, ", "))
+			}
+			roomID = resolved
+		}
+	}
+	stream := types.StreamPublic
+	if h.cfg.Rooms != nil {
+		stream = h.streamForRoom(roomID)
+	}
 	pl := types.MessagePayload{
 		Text:      d.Action.Text,
 		Causation: types.Causation{CausedBy: d.TriggerEvents, ActionID: d.ActionID},
 	}
 	payload, _ := json.Marshal(pl)
-	return types.Event{
+	ev := types.Event{
 		EventID:   types.ActionEventID(d.ActionID, "say"),
-		StreamID:  types.StreamPublic,
+		StreamID:  stream,
 		EventType: types.EventMessage,
 		Actor:     d.AgentID,
 		CreatedAt: time.Now().UTC(),
 		Payload:   payload,
 	}
+	return ev, nil
+}
+
+// resolveSayRoomLocked picks the room a room-less say belongs to: the
+// room of the trigger events when it is unambiguous, otherwise the
+// agent's only room. It reports false when the choice is ambiguous (the
+// agent is in several rooms and no trigger event points at one). Caller
+// must hold h.mu.
+func (h *Hub) resolveSayRoomLocked(agentID string, triggerEvents []string) (string, bool) {
+	rooms := h.cfg.Rooms.RoomsOfAgent(agentID)
+	if len(rooms) == 1 {
+		return rooms[0], true
+	}
+	var found string
+	seen := map[string]bool{}
+	for _, id := range triggerEvents {
+		stream, ok := h.eventStream[id]
+		if !ok {
+			continue
+		}
+		room := ""
+		switch {
+		case stream == types.StreamPublic:
+			room = types.LobbyRoomID
+		case types.IsRoom(stream):
+			room, _ = types.RoomIDFromStream(stream)
+		default:
+			continue
+		}
+		if !seen[room] && h.isRoomMemberLocked(agentID, room) {
+			seen[room] = true
+			found = room
+			if len(seen) > 1 {
+				return "", false // several rooms triggered: ambiguous
+			}
+		}
+	}
+	if found != "" {
+		return found, true
+	}
+	return "", false
+}
+
+// SayRoomChoice is the outcome of resolving where a say without a room
+// argument belongs. Rooms lists the agent's rooms so the caller can
+// explain an ambiguous choice back to the model.
+type SayRoomChoice struct {
+	Room      string   // resolved room; empty when ambiguous
+	Rooms     []string // the agent's rooms, sorted
+	Ambiguous bool
+}
+
+// ResolveSayRoom reports where a say without a room argument would go:
+// the room of the cycle's trigger events when unambiguous, otherwise the
+// agent's only room. Several rooms and no triggering room event is an
+// ambiguous choice (Ambiguous). Without a rooms declaration the lobby is
+// the only room and the choice is never ambiguous.
+func (h *Hub) ResolveSayRoom(agentID string, triggerEvents []types.Event) SayRoomChoice {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var rooms []string
+	if h.cfg.Rooms == nil {
+		if h.agentExists(agentID) {
+			rooms = []string{types.LobbyRoomID}
+		}
+	} else {
+		rooms = h.cfg.Rooms.RoomsOfAgent(agentID)
+	}
+	if h.cfg.Rooms == nil {
+		// No rooms declaration: the shared lobby needs no argument.
+		return SayRoomChoice{Rooms: rooms}
+	}
+	var ids []string
+	for _, ev := range triggerEvents {
+		ids = append(ids, ev.EventID)
+	}
+	room, ok := h.resolveSayRoomLocked(agentID, ids)
+	if !ok {
+		return SayRoomChoice{Rooms: rooms, Ambiguous: true}
+	}
+	return SayRoomChoice{Room: room, Rooms: rooms}
 }
 
 // notePrivateTextLeakLocked counts (descriptively) a public message that
@@ -1134,7 +1457,7 @@ func (h *Hub) commitPrivateLocked(ctx context.Context, d types.Decision, outcome
 	stubPayload, _ := json.Marshal(stubPL)
 	stub := types.Event{
 		EventID:   types.ActionEventID(d.ActionID, "stub"),
-		StreamID:  types.StreamPublic,
+		StreamID:  h.stubStreamLocked(d),
 		EventType: stubType,
 		Actor:     d.AgentID,
 		CreatedAt: time.Now().UTC(),
@@ -1171,6 +1494,53 @@ func (h *Hub) commitPrivateLocked(ctx context.Context, d types.Decision, outcome
 	}
 	outcome.Events = append(outcome.Events, sent)
 	return nil
+}
+
+// stubStreamLocked picks the stream a private stub is committed to:
+// with a rooms declaration, a room both agents are in — the room that
+// triggered the sender's cycle when the recipient is its member,
+// otherwise their first shared room by id; agents that share no room
+// (allowed only when the session permits private messaging across
+// rooms) leave the stub on the public stream as the session-wide record.
+// Without a rooms declaration the stub stays on the public stream.
+// Caller must hold h.mu.
+func (h *Hub) stubStreamLocked(d types.Decision) types.StreamID {
+	if h.cfg.Rooms == nil {
+		return types.StreamPublic
+	}
+	shared := map[string]bool{}
+	for _, room := range h.cfg.Rooms.RoomsOfAgent(d.AgentID) {
+		for _, m := range h.cfg.Rooms.MembersOf(room) {
+			if m == d.Action.To {
+				shared[room] = true
+			}
+		}
+	}
+	if len(shared) == 0 {
+		return types.StreamPublic
+	}
+	for _, id := range d.TriggerEvents {
+		stream, ok := h.eventStream[id]
+		if !ok {
+			continue
+		}
+		room := ""
+		switch {
+		case stream == types.StreamPublic:
+			room = types.LobbyRoomID
+		case types.IsRoom(stream):
+			room, _ = types.RoomIDFromStream(stream)
+		}
+		if shared[room] {
+			return h.streamForRoom(room)
+		}
+	}
+	ids := make([]string, 0, len(shared))
+	for r := range shared {
+		ids = append(ids, r)
+	}
+	sort.Strings(ids)
+	return h.streamForRoom(ids[0])
 }
 
 // ApplyChangeState is the exported single serialized world-state mutation

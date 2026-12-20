@@ -68,6 +68,12 @@ type testRunnerOpts struct {
 	retryBackoff   time.Duration
 	goal           *types.GoalInput
 	endPassTimeout time.Duration
+	// promptBudget overrides the prompt budget config for the session
+	// (nil = default); used e.g. by the load harness.
+	promptBudget *types.PromptBudgetConfig
+	// rooms is the static room declaration for the session (nil =
+	// one shared room).
+	rooms *types.RoomsConfig
 }
 
 func newRunner(t *testing.T, dir string, o testRunnerOpts) *agents.Runner {
@@ -88,6 +94,10 @@ func newRunner(t *testing.T, dir string, o testRunnerOpts) *agents.Runner {
 		EndPassTimeout:         o.endPassTimeout,
 		Goal:                   o.goal,
 	}
+	if o.promptBudget != nil {
+		cfg.PromptBudget = *o.promptBudget
+	}
+	cfg.Rooms = o.rooms
 	if o.retryBackoff == 0 {
 		cfg.RetryBackoff = 5 * time.Millisecond
 	}

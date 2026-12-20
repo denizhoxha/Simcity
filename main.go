@@ -17,6 +17,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -53,6 +54,7 @@ func main() {
 		probeTotal     = flag.Int("probe-total-tokens", 0, "probe: override the prompt budget total (0 = session config); observer experiment for retrieval selection")
 		probeLLM       = flag.Bool("probe-llm", false, "probe: also score with the LLM endpoint (-llm-url)")
 		consAbove      = flag.Int("consolidate-above", 0, "new sessions only: override the in-cycle consolidation trigger (tokens; 0 = default 1500); observer experiment for supersession")
+		roomsFile      = flag.String("rooms-file", "", "rooms file for NEW sessions: static room declaration JSON (with -session-id the stored rooms win)")
 		goalFlag       = flag.String("goal", "", "optional session goal, simple form 'key=value' (string value): the session ends when the goal holds")
 		goalFile       = flag.String("goal-file", "", "optional session goal from a JSON file (full object; -goal and -goal-file are mutually exclusive)")
 		goalEndorse    = flag.String("goal-endorsements", "", "goal endorsements: N | all | majority (default: majority when a goal is set)")
@@ -151,6 +153,27 @@ func main() {
 		cfg.PromptBudget = pb
 	}
 
+	// Static rooms: parsed and checked here for NEW sessions; on
+	// resume the stored declaration is authoritative (the runner logs
+	// this).
+	if *roomsFile != "" {
+		data, rerr := os.ReadFile(*roomsFile)
+		if rerr != nil {
+			log.Fatalf("corridor: read -rooms-file: %v", rerr)
+		}
+		rooms, perr := types.ParseRoomsConfig(data)
+		if perr != nil {
+			log.Fatalf("corridor: %v", perr)
+		}
+		rooms.Normalize() // omitted caps take the documented defaults
+		if *sessionID != "" {
+			log.Printf("corridor: resuming session %s; the stored rooms are authoritative — the rooms file is ignored", *sessionID)
+		} else if verr := types.ValidateRoomsConfig(rooms, personaNames(personas)); verr != nil {
+			log.Fatalf("corridor: %v", verr)
+		}
+		cfg.Rooms = rooms
+	}
+
 	// Goal-based ending: flags for NEW sessions only; on
 	// resume the stored goal is authoritative (the runner logs this).
 	if *goalFlag != "" && *goalFile != "" {
@@ -202,6 +225,16 @@ func main() {
 	log.Printf("corridor: session %s state=%s reason=%q", runner.SessionID(), st, reason)
 	report, _ := json.MarshalIndent(snap, "", "  ")
 	fmt.Println(string(report))
+}
+
+// personaNames lists the persona names in sorted order.
+func personaNames(m map[string]*types.Persona) []string {
+	out := make([]string, 0, len(m))
+	for n := range m {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func sortedKeys(m map[string]*types.Persona) string {

@@ -40,6 +40,14 @@ func (a *Agent) systemPrompt() string {
 
 	b.WriteString("## Your dossier\n")
 	b.WriteString(a.persona.PromptBlock() + "\n\n")
+	if rooms := a.hub.RoomsForAgent(a.id); a.hub.Config().Rooms != nil && rooms != nil {
+		// Rooms declaration: name the agent's rooms and how a say picks
+		// one. Sessions without a declaration keep this prompt byte-identical.
+		b.WriteString("## Your rooms\n")
+		b.WriteString("You are in the rooms: " + strings.Join(rooms, ", ") + ".\n")
+		b.WriteString("Each room has its own conversation, visible only to its members. A say posts to one room: set \"room\" to its id. Omit \"room\" to speak in the room of the events that woke you; when you are in several rooms and none of them woke you, set it explicitly.\n")
+		b.WriteString("You may note or whisper to any agent you share a room with.\n\n")
+	}
 	if guidance, ok := a.persona.DecisionGuidanceOverride(); ok {
 		// decision-guidance.md overrides the decision prompt per persona
 		// It is additive to the dossier: the persona keeps who it
@@ -85,14 +93,20 @@ func labelLine(origin types.Origin, line string) string {
 // live cycle fills it from durable reads; the offline recall probe fills
 // it from an explicitly filtered snapshot.
 type promptSections struct {
-	Digest    []types.Event // public stream events (candidates)
-	Recv      []types.Event // own private stream (received)
-	Sent      []types.Event // own private-sent stream (sent)
-	Res       *world.ReadResult
-	NoEvents  string // overrides the "New events" section (probe snapshot)
-	Budget    *types.PromptBudgetConfig
-	Triggers  []types.Event // the cycle's trigger events (relevance query)
-	SysTokens int           // estimated tokens of the system prompt
+	Digest []types.Event // public stream events (candidates)
+	// Rooms, when set (a rooms declaration), switches the public section
+	// to one subsection per room: Rooms lists the agent's rooms (sorted)
+	// and RoomEvents maps each room id to its stream's events. Both nil
+	// keeps the single public stream rendering byte-identical.
+	Rooms      []string
+	RoomEvents map[string][]types.Event
+	Recv       []types.Event // own private stream (received)
+	Sent       []types.Event // own private-sent stream (sent)
+	Res        *world.ReadResult
+	NoEvents   string // overrides the "New events" section (probe snapshot)
+	Budget     *types.PromptBudgetConfig
+	Triggers   []types.Event // the cycle's trigger events (relevance query)
+	SysTokens  int           // estimated tokens of the system prompt
 	// StatsOut, when set (live cycle), receives retrieval/overflow stats
 	// used by the consolidation trigger.
 	StatsOut *PromptStats
@@ -137,8 +151,11 @@ type PromptBudgetBreakdown struct {
 	Remainder     int           `json:"remainder_tokens"`
 	Private       SectionBudget `json:"private"`
 	Public        SectionBudget `json:"public"`
-	Notes         SectionBudget `json:"notes"`
-	Carryover     SectionBudget `json:"carryover"`
+	// PublicByRoom breaks the public share down per room when the session
+	// declares rooms; absent otherwise. Its entries sum to Public.
+	PublicByRoom map[string]SectionBudget `json:"public_by_room,omitempty"`
+	Notes        SectionBudget            `json:"notes"`
+	Carryover    SectionBudget            `json:"carryover"`
 	// UnspentTokens is what the assembly STILL could not use after the
 	// tail offer: the sections' leftovers net of what the tail
 	// spent across sections, plus any carryover leftover. When candidates
@@ -162,18 +179,57 @@ func (a *Agent) promptBudget(override *types.PromptBudgetConfig) types.PromptBud
 }
 
 func (a *Agent) userPrompt(ctx context.Context, res *world.ReadResult, sysTokens int, stats *PromptStats) string {
-	digest, _ := a.hub.ListEventsAfter(ctx, a.id, types.StreamPublic, 0, 0)
+	var digest []types.Event
+	var rooms []string
+	roomEvents := map[string][]types.Event{}
+	if a.hub.Config().Rooms != nil {
+		// Rooms declaration: the public section is one subsection per room
+		// the agent is in; each room's events come from its own authorized
+		// stream (the lobby's are the public stream's).
+		rooms = a.hub.RoomsForAgent(a.id)
+		for _, room := range rooms {
+			stream := types.RoomStream(room)
+			if room == types.LobbyRoomID {
+				stream = types.StreamPublic
+			}
+			evs, err := a.hub.ListEventsAfter(ctx, a.id, stream, 0, 0)
+			if err != nil {
+				continue // not a member (or unreadable): the room renders nothing
+			}
+			roomEvents[room] = evs
+		}
+	} else {
+		digest, _ = a.hub.ListEventsAfter(ctx, a.id, types.StreamPublic, 0, 0)
+	}
 	recv, _ := a.hub.ListEventsAfter(ctx, a.id, types.PrivateStream(a.id), 0, 0)
 	sent, _ := a.hub.ListEventsAfter(ctx, a.id, types.PrivateSentStream(a.id), 0, 0)
 	var trig []types.Event
-	for _, stream := range []types.StreamID{types.StreamPublic, types.StreamState, types.StreamInterventions, types.PrivateStream(a.id)} {
+	for _, stream := range a.cycleStreams(res) {
 		trig = append(trig, res.Batches[stream]...)
 	}
 	pb := a.promptBudget(nil)
 	return a.assembleUserPrompt(ctx, promptSections{
-		Digest: digest, Recv: recv, Sent: sent, Res: res,
+		Digest: digest, Rooms: rooms, RoomEvents: roomEvents,
+		Recv: recv, Sent: sent, Res: res,
 		Budget: &pb, Triggers: trig, SysTokens: sysTokens, StatsOut: stats,
 	})
+}
+
+// cycleStreams lists the streams a cycle reads its trigger events from,
+// in the render order the new-events section uses: the conversation
+// streams first (the public stream, then the agent's rooms sorted by id),
+// then state, interventions and the agent's own private stream.
+func (a *Agent) cycleStreams(res *world.ReadResult) []types.StreamID {
+	if a.hub.Config().Rooms == nil {
+		return []types.StreamID{types.StreamPublic, types.StreamState, types.StreamInterventions, types.PrivateStream(a.id)}
+	}
+	out := []types.StreamID{types.StreamPublic}
+	for _, room := range a.hub.RoomsForAgent(a.id) {
+		if room != types.LobbyRoomID {
+			out = append(out, types.RoomStream(room))
+		}
+	}
+	return append(out, types.StreamState, types.StreamInterventions, types.PrivateStream(a.id))
 }
 
 // assembleUserPrompt renders the user prompt from explicit sections. It is
@@ -330,13 +386,33 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		}
 	}
 	privateDemand := demandOfCandidates(privCands)
-	publicDemand := demandOfCandidates(pubCands)
+	publicDemand := 0
+	if s.Rooms != nil {
+		for _, room := range s.Rooms {
+			publicDemand += demandOfCandidates(PublicCandidates(s.RoomEvents[room]))
+		}
+	} else {
+		publicDemand = demandOfCandidates(pubCands)
+	}
 	privateBudget, publicBudget, notesBudget, carryBudget := allocateBudgetShares(pb, remainder, privateDemand, publicDemand, demandNotes, carryShare, carryDemand)
+	if s.Rooms != nil {
+		// Per-room rendering: do NOT cap the public share at the rooms'
+		// total demand. The split hands each room a share of the whole;
+		// each room's selection caps what it renders, and the unused
+		// public tokens come back through the tail offer. Capping first
+		// would let the split's per-room rounding drop a message the
+		// total demand would have fitted.
+		publicBudget = int(pb.PublicShare * float64(remainder))
+	}
 
 	// --- public conversation lines (budget-driven; coverage before depth,
-	//     Every public message that addresses the agent gets a line —
+	//     every public message that addresses the agent gets a line —
 	//     full text when it fits, a marked excerpt when it does not; other
-	//     candidates follow by score) ---------------------------------------
+	//     candidates follow by score). With a rooms declaration this is one
+	//     subsection per room: the public share is split among the agent's
+	//     rooms (the triggering room gets at least half) and each room
+	//     selects exactly as the single public section does. Without one,
+	//     the section renders as it always did. -----------------------
 	publicMustCover := func(ev types.Event) bool {
 		if ev.EventType != types.EventMessage {
 			return false
@@ -344,15 +420,44 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		pl, err := types.DecodeMessage(ev.Payload)
 		return err == nil && namesAgent(pl.Text, a.id)
 	}
+	var roomSections []roomSection
 	var pubLines strings.Builder
-	pubPlan := planSelection(a.id, pb, pubCands, trigSet, publicBudget, publicMustCover)
-	pubTokens, pubExcerptToks := renderPlanned(&pubLines, pubCands, pubPlan)
+	var pubPlan coveragePlan
 	pubLine := map[string]bool{}
-	for id := range pubPlan.full {
-		pubLine[id] = true
-	}
-	for id := range pubPlan.excerpt {
-		pubLine[id] = true
+	var pubTokens, pubExcerptToks int
+	if s.Rooms != nil {
+		demands := map[string]int{}
+		for _, room := range s.Rooms {
+			demands[room] = demandOfCandidates(PublicCandidates(s.RoomEvents[room]))
+		}
+		allocs := splitPublicBudget(s.Rooms, publicBudget, a.triggerRoom(s.Triggers), a.roomActivity(s), demands)
+		for _, room := range s.Rooms {
+			var buf strings.Builder
+			rs := roomSection{room: room, cands: PublicCandidates(s.RoomEvents[room]), alloc: allocs[room]}
+			rs.demand = demands[room]
+			rs.plan = planSelection(a.id, pb, rs.cands, trigSet, rs.alloc, publicMustCover)
+			rs.full, rs.excerpt = renderPlanned(&buf, rs.cands, rs.plan)
+			rs.text = buf.String() // the builder stays local: it is never copied
+			rs.lines = map[string]bool{}
+			for id := range rs.plan.full {
+				rs.lines[id] = true
+			}
+			for id := range rs.plan.excerpt {
+				rs.lines[id] = true
+			}
+			roomSections = append(roomSections, rs)
+			pubTokens += rs.full
+			pubExcerptToks += rs.excerpt
+		}
+	} else {
+		pubPlan = planSelection(a.id, pb, pubCands, trigSet, publicBudget, publicMustCover)
+		pubTokens, pubExcerptToks = renderPlanned(&pubLines, pubCands, pubPlan)
+		for id := range pubPlan.full {
+			pubLine[id] = true
+		}
+		for id := range pubPlan.excerpt {
+			pubLine[id] = true
+		}
 	}
 
 	// --- private exchange lines: the agent's OWN received
@@ -389,13 +494,27 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	if pool > 0 {
 		var privE, privF int
 		pool, privE, privF = offerTail(&privLines, privPlan.ranking, privLine, pool)
-		var pubE, pubF int
-		pool, pubE, pubF = offerTail(&pubLines, pubPlan.ranking, pubLine, pool)
+		if s.Rooms != nil {
+			// The leftover public tokens are offered inside the rooms that
+			// could not use their share, in room order.
+			for i := range roomSections {
+				rs := &roomSections[i]
+				var buf strings.Builder
+				var e, f int
+				pool, e, f = offerTail(&buf, rs.plan.ranking, rs.lines, pool)
+				rs.text += buf.String()
+				pubTailExcerpt += e
+				pubTailFull += f
+			}
+		} else {
+			var pubE, pubF int
+			pool, pubE, pubF = offerTail(&pubLines, pubPlan.ranking, pubLine, pool)
+			pubTailFull, pubTailExcerpt = pubF, pubE
+		}
 		var added int
 		pool, added, notesTailToks = offerNoteTail(&notesLines, notesOmitted, pool)
 		notesTailAdded = added
 		privTailFull, privTailExcerpt = privF, privE
-		pubTailFull, pubTailExcerpt = pubF, pubE
 	}
 	unspent := pool // net of the tail offer; carryover leftover is added below
 	notesOmittedLeft := len(notesOmitted) - notesTailAdded
@@ -422,9 +541,25 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	var b strings.Builder
 	b.WriteString(head.String())
 	b.WriteString("## Public conversation (recent)\n")
-	b.WriteString(pubLines.String())
-	if len(pubLine) == 0 {
-		b.WriteString("(nothing yet — the session may be opening; you may initiate)\n")
+	if s.Rooms != nil {
+		// One subsection per room, in room order; each renders exactly as
+		// the single public section does, inside its share of the budget.
+		for i := range roomSections {
+			rs := &roomSections[i]
+			fmt.Fprintf(&b, "### Room %s (members: %s)\n", rs.room, strings.Join(a.hub.RoomMembers(rs.room), ", "))
+			b.WriteString(rs.text)
+			switch {
+			case len(rs.cands) == 0:
+				b.WriteString("(nothing yet — the session may be opening; you may initiate)\n")
+			case len(rs.lines) == 0:
+				b.WriteString("(all messages of this room are outside the current budget share)\n")
+			}
+		}
+	} else {
+		b.WriteString(pubLines.String())
+		if len(pubLine) == 0 {
+			b.WriteString("(nothing yet — the session may be opening; you may initiate)\n")
+		}
 	}
 	b.WriteByte('\n')
 	b.WriteString("## Your private exchanges\n")
@@ -466,8 +601,18 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 
 	if s.StatsOut != nil {
 		s.StatsOut.OverflowTokens += publicDemand - pubTokens
-		s.StatsOut.RetrievalCandidates += len(pubCands)
-		s.StatsOut.RetrievalSelected += len(pubLine)
+		if s.Rooms != nil {
+			cands, selected := 0, 0
+			for _, rs := range roomSections {
+				cands += len(rs.cands)
+				selected += len(rs.lines)
+			}
+			s.StatsOut.RetrievalCandidates += cands
+			s.StatsOut.RetrievalSelected += selected
+		} else {
+			s.StatsOut.RetrievalCandidates += len(pubCands)
+			s.StatsOut.RetrievalSelected += len(pubLine)
+		}
 		s.StatsOut.OverflowTokens += privateDemand - privTokens
 		s.StatsOut.RetrievalCandidates += len(privCands)
 		s.StatsOut.RetrievalSelected += len(privPlan.full)
@@ -476,6 +621,16 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	// --- budget breakdown: the exact numbers of THIS assembly, so
 	//     the probe reports where the budget went instead of an estimate.
 	if s.BreakdownOut != nil {
+		publicByRoom := map[string]SectionBudget(nil)
+		if s.Rooms != nil {
+			for i := range roomSections {
+				rs := &roomSections[i]
+				if publicByRoom == nil {
+					publicByRoom = map[string]SectionBudget{}
+				}
+				publicByRoom[rs.room] = SectionBudget{Demand: rs.demand, Allocated: rs.alloc, FullText: rs.full, Excerpt: rs.excerpt, LeftOver: rs.unused()}
+			}
+		}
 		*s.BreakdownOut = PromptBudgetBreakdown{
 			TotalTokens:   pb.TotalTokens,
 			SystemPrompt:  s.SysTokens,
@@ -484,6 +639,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 			Remainder:     remainder,
 			Private:       SectionBudget{Demand: privateDemand, Allocated: privateBudget, FullText: privTokens, Excerpt: privExcerptToks, LeftOver: leftover(privateBudget, privTokens+privExcerptToks)},
 			Public:        SectionBudget{Demand: publicDemand, Allocated: publicBudget, FullText: pubTokens, Excerpt: pubExcerptToks, LeftOver: leftover(publicBudget, pubTokens+pubExcerptToks)},
+			PublicByRoom:  publicByRoom,
 			Notes:         SectionBudget{Demand: demandNotes, Allocated: notesBudget, FullText: notesUsed, LeftOver: leftover(notesBudget, notesUsed)},
 			Carryover:     SectionBudget{Demand: carryDemand, Allocated: carryBudget, FullText: carryUsed, LeftOver: leftover(carryBudget, carryUsed)},
 			UnspentTokens: unspent,
@@ -859,7 +1015,7 @@ func (a *Agent) newEventEntries(s promptSections) []newEventEntry {
 		return nil
 	}
 	var entries []newEventEntry
-	for _, stream := range []types.StreamID{types.StreamPublic, types.StreamState, types.StreamInterventions, types.PrivateStream(a.id)} {
+	for _, stream := range a.cycleStreams(s.Res) {
 		for _, ev := range s.Res.Batches[stream] {
 			if isEcho(a.id, ev) {
 				continue // Echoes of own writes are distinguished by event identity
@@ -926,6 +1082,138 @@ func isEcho(agentID string, ev types.Event) bool {
 		return false
 	}
 	return ev.Actor == agentID
+}
+
+// roomSection is one room's subsection of the public conversation: its
+// candidates, its share of the public budget, and the rendered lines.
+// It renders exactly like the single public section did — coverage
+// before depth, scored selection within the share — and the tail offer
+// spends the section's leftover pool inside it.
+type roomSection struct {
+	room    string
+	cands   []retrievalCandidate
+	alloc   int
+	demand  int
+	plan    coveragePlan
+	full    int
+	excerpt int
+	text    string // the rendered lines (a strings.Builder is never copied)
+	lines   map[string]bool
+}
+
+// unused returns the tokens of the room's share that neither full text
+// nor excerpts used (never negative).
+func (rs *roomSection) unused() int {
+	return leftover(rs.alloc, rs.full+rs.excerpt)
+}
+
+// splitPublicBudget divides the public conversation share among the
+// agent's rooms. The room of the cycle's trigger events gets at least
+// half the share; the rest is split by the rooms' unseen activity (the
+// events each room produced since the agent's last read), falling back
+// to the rooms' demand and then to an even split. Without a trigger
+// room the whole share is split by weight. Deterministic: same inputs,
+// same allocation, and the parts always sum to the budget.
+func splitPublicBudget(rooms []string, budget int, triggerRoom string, activity, demand map[string]int) map[string]int {
+	out := map[string]int{}
+	if len(rooms) == 0 {
+		return out
+	}
+	if len(rooms) == 1 {
+		out[rooms[0]] = budget
+		return out
+	}
+	weight := func(room string) int {
+		if w := activity[room]; w > 0 {
+			return w
+		}
+		return demand[room]
+	}
+	others := rooms
+	rest := budget
+	if triggerRoom != "" {
+		for _, r := range rooms {
+			if r == triggerRoom {
+				out[r] = budget - budget/2 // at least half
+				rest = budget / 2
+				break
+			}
+		}
+		others = nil
+		for _, r := range rooms {
+			if r != triggerRoom {
+				others = append(others, r)
+			}
+		}
+	}
+	sumW := 0
+	for _, r := range others {
+		sumW += weight(r)
+	}
+	given := 0
+	if sumW <= 0 {
+		// No activity signal: split evenly, remainder in room order.
+		base := rest / len(others)
+		extra := rest % len(others)
+		for i, r := range others {
+			g := base
+			if i < extra {
+				g++
+			}
+			out[r] = g
+			given += g
+		}
+	} else {
+		for _, r := range others {
+			g := rest * weight(r) / sumW
+			out[r] = g
+			given += g
+		}
+		for _, r := range others {
+			if given >= rest {
+				break
+			}
+			out[r]++
+			given++
+		}
+	}
+	return out
+}
+
+// triggerRoom names the room of the cycle's trigger events (empty when
+// no trigger event belongs to a room the agent is in).
+func (a *Agent) triggerRoom(triggers []types.Event) string {
+	choice := a.hub.ResolveSayRoom(a.id, triggers)
+	return choice.Room
+}
+
+// roomActivity counts, per room, the events that arrived after the
+// agent's last-cycle cursor: the room's unseen activity. Without a read
+// result (the probe snapshot) no activity is known and the split falls
+// back to demand.
+func (a *Agent) roomActivity(s promptSections) map[string]int {
+	out := map[string]int{}
+	if s.Res == nil {
+		return out
+	}
+	for _, room := range s.Rooms {
+		stream := types.StreamPublic
+		if room != types.LobbyRoomID {
+			stream = types.RoomStream(room)
+		}
+		cursor, ok := s.Res.Cursors[stream]
+		if !ok {
+			continue
+		}
+		n := 0
+		for _, ev := range s.RoomEvents[room] {
+			if ev.StreamSeq > cursor {
+				n++
+			}
+		}
+		out[room] = n
+	}
+	return out
 }
 
 func formatEventLine(ev types.Event) string {
