@@ -171,3 +171,31 @@ func TestSelectionOnlyFromGivenCandidates(t *testing.T) {
 		}
 	}
 }
+
+// Salience awards the addressed point for public messages that mention
+// the agent by a single name token (issue #7): the old full-name
+// strings.Contains rule never fired on live dialogue.
+func TestSalienceAddressedByNameToken(t *testing.T) {
+	ev := func(text string) types.Event {
+		pl, _ := json.Marshal(types.MessagePayload{Text: text})
+		return types.Event{
+			EventID: "evt_sal_" + text, StreamID: types.StreamPublic, StreamSeq: 1,
+			EventType: types.EventMessage, Actor: "Ada", Payload: pl,
+		}
+	}
+	addressed := salienceScore("Andreas Babler", ev("Andreas — the grid is failing"))
+	if addressed <= 0 {
+		t.Fatalf("first-name address scored %v, want the addressed salience point", addressed)
+	}
+	possessive := salienceScore("Andreas Babler", ev("Babler's own office said so"))
+	if possessive <= 0 {
+		t.Fatalf("possessive address scored %v, want the addressed salience point", possessive)
+	}
+	unaddressed := salienceScore("Andreas Babler", ev("the grid is failing"))
+	if unaddressed != 0 {
+		t.Fatalf("unaddressed message scored %v, want the addressed point absent", unaddressed)
+	}
+	if addressed != possessive {
+		t.Fatalf("possessive score %v != plain address %v", possessive, addressed)
+	}
+}

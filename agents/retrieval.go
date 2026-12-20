@@ -214,7 +214,11 @@ func salienceScore(agent string, ev types.Event) float64 {
 	}
 	switch ev.EventType {
 	case types.EventMessage:
-		if pl, err := types.DecodeMessage(ev.Payload); err == nil && strings.Contains(pl.Text, agent) {
+		// Shared name matching (issue #7): the full name OR any name token
+		// standing as a word, with apostrophes and other punctuation as
+		// boundaries. The full name rarely appears in live dialogue, so the
+		// old strings.Contains(fullName) rule never awarded this point.
+		if pl, err := types.DecodeMessage(ev.Payload); err == nil && namesAgent(pl.Text, agent) {
 			s++
 		}
 	case types.EventPrivateNoteStub, types.EventPrivateWhisperStub:

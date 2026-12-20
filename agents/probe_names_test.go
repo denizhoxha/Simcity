@@ -18,6 +18,12 @@ func TestNamesAgent(t *testing.T) {
 		{"Hankering for power", "Peter Hanke", false, "name embedded in a longer word must not match"},
 		{"Meinl-Reisinger responds", "Beate Meinl-Reisinger", true, "hyphenated surname token"},
 		{"Beate and Beate again", "Beate Meinl-Reisinger", true, "first name repeated"},
+		{"Babler's position shifted overnight", "Andreas Babler", true, "ASCII possessive is a boundary"},
+		{"Andreas\u2019s office confirmed the memo", "Andreas Babler", true, "typographic possessive is a boundary"},
+		{"Babler, we need a decision", "Andreas Babler", true, "comma boundary"},
+		{"Babler. The grid is failing.", "Andreas Babler", true, "full-stop boundary"},
+		{"Bablerism is not a name", "Andreas Babler", false, "name embedded in a longer word must not match"},
+		{"Babler\u00f6 never appears", "Andreas Babler", false, "non-ASCII letter is not a boundary"},
 		{"", "Christian Stocker", false, "empty text"},
 		{"Christian Stocker", "", false, "empty name"},
 	}
