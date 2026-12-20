@@ -135,7 +135,9 @@ func TestEndPassReserveKeepsTotalWithinLimit(t *testing.T) {
 	dir := t.TempDir()
 	ada := &consolFake{decisions: []string{sayAction("ada-1"), waitAction(60000)}, summary: "s"}
 	bo := &consolFake{decisions: []string{stopAction()}, summary: "s"}
-	// EndPassReserve nil -> automatic: one call per agent (2).
+	// EndPassReserve nil -> automatic (gap 4): one call per agent, but
+	// never more than floor(4/4) = 1 — the cap binds, so one agent is
+	// served and the other is counted as skipped_budget.
 	r := newEndPassRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, func(c *agents.RunnerConfig) {
 		c.Budgets = types.Budgets{MaxLLMCalls: 4}
 	})
@@ -147,11 +149,11 @@ func TestEndPassReserveKeepsTotalWithinLimit(t *testing.T) {
 	if total > 4 {
 		t.Fatalf("total LLM calls = %d, over the limit 4", total)
 	}
-	if snap.EndPassRan != 2 {
-		t.Fatalf("end_pass_ran = %d, want 2 (the reserve must let the pass run)", snap.EndPassRan)
+	if snap.EndPassRan != 1 || snap.EndPassSkippedBudget != 1 {
+		t.Fatalf("end passes: ran=%d skipped=%d, want 1/1 (reserve is floor(4/4)=1)", snap.EndPassRan, snap.EndPassSkippedBudget)
 	}
 	if total != 4 {
-		t.Fatalf("total LLM calls = %d, want 4 (2 decisions + 2 reserve calls)", total)
+		t.Fatalf("total LLM calls = %d, want 4 (3 decisions + 1 reserve call)", total)
 	}
 }
 
@@ -247,5 +249,176 @@ func TestEndPassTimeoutCounted(t *testing.T) {
 	}
 	if st, _ := r.Hub().SessionStatus(); st != types.SessionCompleted {
 		t.Fatalf("session = %s; a timeout must not block finalization", st)
+	}
+}
+
+// countingBackend wraps a backend and counts every Complete call, so a
+// test can prove the TOTAL call count never exceeds the session cap.
+type countingBackend struct {
+	inner llm.Backend
+	n     int
+	mu    sync.Mutex
+}
+
+func (b *countingBackend) Complete(ctx context.Context, system, user string) (*llm.Result, error) {
+	b.mu.Lock()
+	b.n++
+	b.mu.Unlock()
+	return b.inner.Complete(ctx, system, user)
+}
+
+func (b *countingBackend) Capabilities() llm.Capabilities { return b.inner.Capabilities() }
+func (b *countingBackend) Config() llm.Config             { return b.inner.Config() }
+func (b *countingBackend) calls() int                     { b.mu.Lock(); defer b.mu.Unlock(); return b.n }
+
+// Gap 4: the automatic reserve is one call per agent (two with
+// carryover), never more than a quarter of the call budget, minimum 1
+// when a limit is set.
+func TestEndPassReserveCap(t *testing.T) {
+	cases := []struct {
+		agents      int
+		carryover   bool
+		maxLLMCalls int
+		want        int
+	}{
+		{7, true, 30, 7},   // 14 capped to floor(30/4) = 7
+		{7, false, 100, 7}, // base 7 < cap 25
+		{3, true, 8, 2},    // 6 capped to floor(8/4) = 2
+		{1, false, 2, 1},   // floor(2/4) = 0 -> minimum 1
+		{7, true, 0, 14},   // no cap: the uncapped base
+	}
+	for _, c := range cases {
+		if got := agents.EndPassReserve(c.agents, c.carryover, c.maxLLMCalls); got != c.want {
+			t.Errorf("EndPassReserve(%d, %v, %d) = %d, want %d", c.agents, c.carryover, c.maxLLMCalls, got, c.want)
+		}
+	}
+}
+
+// Gap 4: 7 agents, a 30-call limit and carryover on -> the automatic
+// reserve is 7 (quarter of the cap, floor(30/4)); the TOTAL call count
+// stays at or below 30 and every agent is served.
+func TestEndPassReserveSevenAgentsLimit30(t *testing.T) {
+	dir := t.TempDir()
+	names := []string{"A1", "A2", "A3", "A4", "A5", "A6", "A7"}
+	backends := map[string]llm.Backend{}
+	for _, n := range names {
+		backends[n] = &consolFake{
+			decisions: []string{sayAction("the cabinet settled the wave list"), stopAction()},
+			summary:   "the wave list is settled for the record",
+		}
+	}
+	pb := agents.DefaultPromptBudget()
+	pb.ConsolidateAbove = 1_000_000 // no in-cycle consolidation: the end pass is the only source
+	cfg := agents.RunnerConfig{
+		DataDir:           dir,
+		Topic:             "reserve fixture",
+		Personas:          personas(names...),
+		Backends:          backends,
+		PrivateChannel:    true,
+		Carryover:         true,
+		PromptBudget:      pb,
+		SkipLLMCheck:      true,
+		RetryBackoff:      5 * time.Millisecond,
+		MaxRepairAttempts: 3,
+		Budgets:           types.Budgets{MaxLLMCalls: 30},
+	}
+	r, err := agents.NewRunner(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	if err := runWithTimeout(t, r, 60*time.Second); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	snap := r.MetricsSnapshot()
+	calls, _, _ := r.Hub().BudgetUsage()
+	if calls > 30 {
+		t.Fatalf("total LLM calls = %d, want at most 30", calls)
+	}
+	if snap.EndPassRan != 7 {
+		t.Fatalf("end_pass_ran = %d, want 7 (14 decisions leave the reserve untouched)", snap.EndPassRan)
+	}
+	if snap.CarryoverEntriesAppended != 7 {
+		t.Fatalf("carryover_entries_appended = %d, want 7", snap.CarryoverEntriesAppended)
+	}
+}
+
+// Gap 4: when the cap BINDS, the small reserve is what the end pass may
+// still use: decisions stop a quarter early, agents are served in a
+// fixed (name) order and the rest are counted as end_pass_skipped_budget.
+func TestEndPassReserveBindingCap(t *testing.T) {
+	dir := t.TempDir()
+	names := []string{"A1", "A2", "A3", "A4", "A5", "A6", "A7"}
+	backends := map[string]llm.Backend{}
+	for _, n := range names {
+		backends[n] = &consolFake{
+			decisions: []string{sayAction("the cabinet settled the wave list"), waitAction(60_000)},
+			summary:   "the wave list is settled for the record",
+		}
+	}
+	pb := agents.DefaultPromptBudget()
+	pb.ConsolidateAbove = 1_000_000
+	cfg := agents.RunnerConfig{
+		DataDir:           dir,
+		Topic:             "binding cap fixture",
+		Personas:          personas(names...),
+		Backends:          backends,
+		PrivateChannel:    true,
+		Carryover:         true,
+		PromptBudget:      pb,
+		SkipLLMCheck:      true,
+		RetryBackoff:      5 * time.Millisecond,
+		MaxRepairAttempts: 3,
+		Budgets:           types.Budgets{MaxLLMCalls: 12},
+	}
+	r, err := agents.NewRunner(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	if err := runWithTimeout(t, r, 60*time.Second); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	snap := r.MetricsSnapshot()
+	calls, _, _ := r.Hub().BudgetUsage()
+	if calls > 12 {
+		t.Fatalf("total LLM calls = %d, want at most 12", calls)
+	}
+	if calls != 12 {
+		t.Fatalf("total LLM calls = %d, want 12 (9 decisions + 3 reserve calls)", calls)
+	}
+	if snap.EndPassSkippedBudget < 1 {
+		t.Fatalf("end_pass_skipped_budget = %d, want >= 1 (the reserve cannot serve all 14 end-pass steps)", snap.EndPassSkippedBudget)
+	}
+	if snap.EndPassRan+snap.EndPassSkippedBudget != 7 {
+		t.Fatalf("end passes: ran=%d skipped=%d, want the 7 agents accounted for", snap.EndPassRan, snap.EndPassSkippedBudget)
+	}
+}
+
+// Gap 4: an INVALID end-pass answer causes exactly ONE backend call for
+// that step (no repair retry); the fallback path is used.
+func TestEndPassInvalidAnswerSingleAttempt(t *testing.T) {
+	dir := t.TempDir()
+	ada := &consolFake{
+		decisions:   []string{sayAction("wrap up"), stopAction()},
+		provMode:    3, // garbage consolidation answers
+		distillJunk: true,
+	}
+	bo := &consolFake{decisions: []string{sayAction("agreed"), stopAction()}, summary: "corridor settled"}
+	r := newEndPassRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, func(c *agents.RunnerConfig) {
+		c.Carryover = true
+	})
+	if err := runWithTimeout(t, r, 30*time.Second); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if ada.consCalls != 1 {
+		t.Fatalf("end-pass consolidation backend calls = %d, want exactly 1 (no repair retry at the end pass)", ada.consCalls)
+	}
+	snap := r.MetricsSnapshot()
+	if snap.EndPassFailed != 1 {
+		t.Fatalf("end_pass_failed = %d, want 1 (Ada's invalid answer)", snap.EndPassFailed)
+	}
+	// The fallback still wrote Ada's carryover from... nothing: Ada has no
+	// note, so nothing to carry. Bo distilled normally.
+	if snap.CarryoverEntriesAppended != 1 {
+		t.Fatalf("carryover_entries_appended = %d, want 1 (only Bo has a note)", snap.CarryoverEntriesAppended)
 	}
 }

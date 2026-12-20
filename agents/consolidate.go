@@ -248,7 +248,13 @@ func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (Consolid
 	model := a.backend.Config().Model
 	temperature := a.backend.Config().Temperature
 	var lastErrs []string
+	// The session-end pass makes ONE attempt per step (gap 4): repair
+	// retries would eat the small reserve other agents still need; an
+	// invalid answer is counted and the fallback path is used instead.
 	maxAttempts := a.cfg.MaxRepairAttempts + 1
+	if endPass {
+		maxAttempts = 1
+	}
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		var berr error
 		if endPass {

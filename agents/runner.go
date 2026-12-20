@@ -39,6 +39,32 @@ const (
 // pass (issue #3).
 const DefaultEndPassTimeout = 120 * time.Second
 
+// EndPassReserve is the automatic session-end pass reserve (issue #3,
+// gap 4): one call per agent, two when carryover is on (consolidation
+// plus distillation) — but never more than a quarter of the session
+// call budget (rounded down, minimum 1 when a limit is set), so a small
+// session keeps most of its budget for decisions. When the cap binds,
+// agents are served in a fixed order and the rest are counted as
+// end_pass_skipped_budget. maxLLMCalls <= 0 means no cap: the reserve
+// is the uncapped base (callers only set a reserve when a cap exists).
+func EndPassReserve(nAgents int, carryover bool, maxLLMCalls int) int {
+	base := nAgents
+	if carryover {
+		base *= 2
+	}
+	if maxLLMCalls <= 0 {
+		return base
+	}
+	cap := maxLLMCalls / 4
+	if cap < 1 {
+		cap = 1
+	}
+	if base < cap {
+		return base
+	}
+	return cap
+}
+
 // DefaultPromptBudget is the prompt budget / retrieval scoring default
 // (design v2 sections 3/5): the shares are a starting guess to be tuned
 // with the recall probe, recorded in the session config at creation.
@@ -88,11 +114,11 @@ type RunnerConfig struct {
 	PromptBudget types.PromptBudgetConfig
 
 	// EndPassReserve sizes the session-end consolidation reserve (issue
-	// #3, extension of R5.6): nil = automatic (one call per agent when a
-	// MaxLLMCalls budget is set, two per agent when carryover is enabled
-	// for consolidation + carryover distillation — issue #8), 0 = off,
-	// N = reserve N calls. Only the end pass may use the reserve; the
-	// total never exceeds MaxLLMCalls.
+	// #3, extension of R5.6): nil = automatic (EndPassReserve: one call
+	// per agent, two with carryover on — issue #8 — but never more than
+	// a quarter of MaxLLMCalls, gap 4), 0 = off, N = reserve N calls.
+	// Only the end pass may use the reserve; the total never exceeds
+	// MaxLLMCalls.
 	EndPassReserve *int
 	// EndPassTimeout bounds ONE agent's session-end consolidation pass
 	// (issue #3); a timeout is counted and does not block the other
@@ -187,21 +213,21 @@ func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 	}
 
 	// Session-end pass reserve (issue #3, extension of R5.6): decision
-	// calls stop one call per agent early when a call budget is set, and
-	// only the end pass may use that reserve. Configurable; 0 turns it
-	// off. Run-level, never persisted in session.json.
+	// calls stop early when a call budget is set, and only the end pass
+	// may use the reserve. Configurable; 0 turns it off. Run-level,
+	// never persisted in session.json.
 	if cfg.EndPassReserve != nil {
 		hub.SetEndPassReserve(*cfg.EndPassReserve)
 	} else if cfg.Budgets.MaxLLMCalls > 0 {
-		// Two calls per agent when carryover is on: one for the end-pass
-		// consolidation and one for the carryover distillation (issue
-		// #8). hub.CarryoverEnabled() reads the durable session config,
-		// so a resume gets the right reserve too.
-		reserve := len(names)
-		if hub.CarryoverEnabled() {
-			reserve *= 2
-		}
+		// Gap 4: the automatic reserve never takes more than a quarter of
+		// the call budget — a small session must not lose most of its
+		// decisions to the end pass. When the cap binds, agents are
+		// served in a fixed (name) order and the rest are counted as
+		// end_pass_skipped_budget.
+		reserve := EndPassReserve(len(names), hub.CarryoverEnabled(), cfg.Budgets.MaxLLMCalls)
 		hub.SetEndPassReserve(reserve)
+		log.Printf("corridor: session %s end-pass reserve: %d of %d max LLM calls reserved; %d remain for decision calls",
+			hub.SessionID(), reserve, cfg.Budgets.MaxLLMCalls, cfg.Budgets.MaxLLMCalls-reserve)
 	}
 
 	// Startup diagnostics (R6.4).
