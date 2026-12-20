@@ -91,12 +91,23 @@ type consolidationResponse struct {
 
 // consolidationStreams lists the streams whose events may enter a
 // consolidation window: everything the agent is authorized to read.
-// Private-sent copies are included: they are the agent's own.
-func consolidationStreams(agentID string) []types.StreamID {
-	return []types.StreamID{
+// Private-sent copies are included: they are the agent's own. With a
+// rooms declaration the agent's room streams are included too — the
+// window (and with it the citable provenance) covers exactly what the
+// agent can read.
+func (a *Agent) consolidationStreams() []types.StreamID {
+	streams := []types.StreamID{
 		types.StreamPublic, types.StreamState, types.StreamInterventions,
-		types.PrivateStream(agentID), types.PrivateSentStream(agentID),
+		types.PrivateStream(a.id), types.PrivateSentStream(a.id),
 	}
+	if a.hub.Config().Rooms != nil {
+		for _, room := range a.hub.RoomsForAgent(a.id) {
+			if room != types.LobbyRoomID {
+				streams = append(streams, types.RoomStream(room))
+			}
+		}
+	}
+	return streams
 }
 
 // consolidateOverflow runs one bounded consolidation pass. The outcome
@@ -121,7 +132,7 @@ func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (Consolid
 	}
 	var windows []streamWindow
 	inputTokens := 0
-	for _, stream := range consolidationStreams(a.id) {
+	for _, stream := range a.consolidationStreams() {
 		cursor := int64(-1)
 		if v, ok := cp.MemoryCursors[string(stream)]; ok {
 			cursor = v

@@ -100,9 +100,12 @@ type ProbeReport struct {
 	// agent: the private counterpart of PublicAddressed. Under a binding
 	// budget this is where scored selection shows up.
 	ReceivedAddressed ProbeBreakdown `json:"received_addressed"`
-	LLM               []LLMProbeItem `json:"llm,omitempty"`
-	LLMCounts         LLMProbeCounts `json:"llm_counts"`
-	GeneratedAt       time.Time      `json:"generated_at"`
+	// PublicAddressedByRoom breaks the public-addressed class down per
+	// room when the session declares rooms; absent otherwise.
+	PublicAddressedByRoom map[string]ProbeBreakdown `json:"public_addressed_by_room,omitempty"`
+	LLM                   []LLMProbeItem            `json:"llm,omitempty"`
+	LLMCounts             LLMProbeCounts            `json:"llm_counts"`
+	GeneratedAt           time.Time                 `json:"generated_at"`
 	// Budget is the effective prompt budget the probe measured under
 	// (session config, optionally with the observer's total override): the shares and weights are the session's own.
 	Budget types.PromptBudgetConfig `json:"budget"`
@@ -200,6 +203,31 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 	} else if opts.TotalTokensOverride > 0 {
 		effBudget.TotalTokens = opts.TotalTokensOverride
 	}
+	// Rooms declaration: the probe measures the same per-room prompt the
+	// live cycle builds — one subsection per room the agent is in, its
+	// events read from the room's stream (observer privilege), frozen at
+	// the probe position like the private streams.
+	var rooms []string
+	roomEvents := map[string][]types.Event{}
+	if hub.Config().Rooms != nil && !opts.Legacy {
+		rooms = hub.RoomsForAgent(opts.Agent)
+		for _, room := range rooms {
+			stream := types.StreamPublic
+			if room != types.LobbyRoomID {
+				stream = types.RoomStream(room)
+			}
+			evs, rerr := obs.AllEvents(ctx, stream, 0, 0)
+			if rerr != nil {
+				continue
+			}
+			for _, ev := range evs {
+				if before(ev) {
+					roomEvents[room] = append(roomEvents[room], ev)
+				}
+			}
+		}
+	}
+
 	var prompt string
 	mode := "current"
 	var breakdown *PromptBudgetBreakdown
@@ -208,17 +236,26 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 		prompt = a.legacyProbePrompt(digest)
 	} else {
 		// Relevance query at probe time: the most recent public messages
-		// (the current topic) — the probe has no live cycle.
+		// (the current topic) — the probe has no live cycle. With rooms,
+		// the topic is the most recent messages of the agent's rooms.
+		topicSource := digest
+		if rooms != nil {
+			topicSource = nil
+			for _, room := range rooms {
+				topicSource = append(topicSource, roomEvents[room]...)
+			}
+		}
 		var triggers []types.Event
-		for i := len(digest) - 1; i >= 0 && len(triggers) < 5; i-- {
-			if digest[i].EventType == types.EventMessage {
-				triggers = append(triggers, digest[i])
+		for i := len(topicSource) - 1; i >= 0 && len(triggers) < 5; i-- {
+			if topicSource[i].EventType == types.EventMessage {
+				triggers = append(triggers, topicSource[i])
 			}
 		}
 		sysTokens := EstimateTokens(a.systemPrompt())
 		breakdown = &PromptBudgetBreakdown{}
 		prompt = a.assembleUserPrompt(ctx, promptSections{
-			Digest: digest, Recv: recv, Sent: sent,
+			Digest: digest, Rooms: rooms, RoomEvents: roomEvents,
+			Recv: recv, Sent: sent,
 			NoEvents:     "(none — probe snapshot: cursors at the end of the stream)",
 			Budget:       &effBudget,
 			Triggers:     triggers,
@@ -239,8 +276,15 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 		Budget:       effBudget,
 	}
 	report.BudgetBreakdown = breakdown // Public messages addressed to the agent by name.
+	addressedSrc := digest
+	if rooms != nil {
+		addressedSrc = nil
+		for _, room := range rooms {
+			addressedSrc = append(addressedSrc, roomEvents[room]...)
+		}
+	}
 	var addressed []types.Event
-	for _, ev := range digest {
+	for _, ev := range addressedSrc {
 		if ev.EventType != types.EventMessage {
 			continue
 		}
@@ -251,6 +295,23 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 		addressed = append(addressed, ev)
 	}
 	report.PublicAddressed = scorePrivatePresence(prompt, addressed)
+	if rooms != nil {
+		report.PublicAddressedByRoom = map[string]ProbeBreakdown{}
+		for _, room := range rooms {
+			var inRoom []types.Event
+			for _, ev := range roomEvents[room] {
+				if ev.EventType != types.EventMessage {
+					continue
+				}
+				pl, err := types.DecodeMessage(ev.Payload)
+				if err != nil || !namesAgent(pl.Text, opts.Agent) {
+					continue
+				}
+				inRoom = append(inRoom, ev)
+			}
+			report.PublicAddressedByRoom[room] = scorePrivatePresence(prompt, inRoom)
+		}
+	}
 
 	// Received private messages whose text names the agent (the private
 	// counterpart of the public addressed class).
