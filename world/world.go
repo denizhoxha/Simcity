@@ -67,6 +67,10 @@ type SessionConfig struct {
 	// before (endless, or ended by the caps). A session without a
 	// goal writes no "goal" field.
 	Goal *types.GoalConfig `json:"goal,omitempty"`
+	// Rooms is the static room declaration for a NEW session; nil means
+	// one shared room (the lobby) with every agent a member. Rooms never
+	// change during a session; on resume the stored declaration wins.
+	Rooms *types.RoomsConfig `json:"rooms,omitempty"`
 }
 
 // BootstrapOptions describes a session to create or resume.
@@ -90,6 +94,10 @@ type BootstrapOptions struct {
 	// creation. On resume the stored goal is authoritative and this is
 	// ignored.
 	Goal *types.GoalInput
+	// Rooms is the static room declaration for a NEW session; nil =
+	// one shared room with every agent a member. On resume the stored
+	// declaration is authoritative and this is ignored.
+	Rooms *types.RoomsConfig
 }
 
 // BootstrapSession creates or resumes a session: it opens the filesystem
@@ -160,6 +168,7 @@ func BootstrapSession(ctx context.Context, opts BootstrapOptions, q queue.Queue)
 	}
 	cfg.PromptBudget = opts.PromptBudget
 	cfg.Carryover = opts.Carryover
+	cfg.Rooms = opts.Rooms
 	if opts.Goal != nil {
 		goal, err := opts.Goal.Resolve(opts.Agents)
 		if err != nil {
@@ -417,6 +426,12 @@ func validateConfig(cfg *SessionConfig) error {
 			return err
 		}
 	}
+	if cfg.Rooms != nil {
+		cfg.Rooms.Normalize()
+		if err := types.ValidateRoomsConfig(cfg.Rooms, cfg.Agents); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -425,7 +440,90 @@ func (h *Hub) candidateStreams() []types.StreamID {
 	for _, a := range h.cfg.Agents {
 		streams = append(streams, types.PrivateStream(a), types.PrivateSentStream(a))
 	}
+	for _, s := range h.roomStreams() {
+		streams = append(streams, s)
+	}
 	return streams
+}
+
+// roomStreams returns the streams of the declared rooms other than the
+// lobby: the lobby is backed by the existing public stream.
+func (h *Hub) roomStreams() []types.StreamID {
+	if h.cfg.Rooms == nil {
+		return nil
+	}
+	var out []types.StreamID
+	for _, r := range h.cfg.Rooms.Rooms {
+		if r.ID == types.LobbyRoomID {
+			continue
+		}
+		out = append(out, types.RoomStream(r.ID))
+	}
+	return out
+}
+
+// streamForRoom maps a room id to its stream: the lobby is the public
+// stream, every other room has its own.
+func (h *Hub) streamForRoom(roomID string) types.StreamID {
+	if roomID == types.LobbyRoomID {
+		return types.StreamPublic
+	}
+	return types.RoomStream(roomID)
+}
+
+// RoomIDs returns the session's rooms. Without a rooms declaration the
+// single shared room "lobby" (the public stream) is reported.
+func (h *Hub) RoomIDs() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cfg.Rooms == nil {
+		return []string{types.LobbyRoomID}
+	}
+	return h.cfg.Rooms.SortedRoomIDs()
+}
+
+// RoomsForAgent returns the rooms an agent is in, sorted by id.
+// Without a rooms declaration every agent is in the lobby.
+func (h *Hub) RoomsForAgent(agentID string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cfg.Rooms == nil {
+		if h.agentExists(agentID) {
+			return []string{types.LobbyRoomID}
+		}
+		return nil
+	}
+	return h.cfg.Rooms.RoomsOfAgent(agentID)
+}
+
+// RoomMembers returns the members of one room (nil for an undeclared
+// room; an absent lobby has no members). Without a rooms declaration
+// every agent is a member of the lobby.
+func (h *Hub) RoomMembers(roomID string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cfg.Rooms == nil {
+		if roomID != types.LobbyRoomID {
+			return nil
+		}
+		return append([]string{}, h.cfg.Agents...)
+	}
+	return h.cfg.Rooms.MembersOf(roomID)
+}
+
+// SharesRoomWith reports the first room (by declaration) two agents are
+// both a member of. Without a rooms declaration all agents share the
+// lobby.
+func (h *Hub) SharesRoomWith(a, b string) (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cfg.Rooms == nil {
+		if h.agentExists(a) && h.agentExists(b) {
+			return types.LobbyRoomID, true
+		}
+		return "", false
+	}
+	return h.cfg.Rooms.SharesRoomWith(a, b)
 }
 
 func (h *Hub) agentExists(agentID string) bool {

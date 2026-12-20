@@ -62,6 +62,25 @@ func PrivateSentSender(s StreamID) (string, bool) {
 	return string(s)[len(privateSentPrefix):], true
 }
 
+// roomPrefix addresses a room stream: every room except the lobby has
+// its own stream under events/rooms/<room>/; the lobby IS the existing
+// public stream and keeps the stream id "public".
+const roomPrefix = "room:"
+
+// IsRoom reports whether s addresses a room stream ("room:<room>").
+func IsRoom(s StreamID) bool { return strings.HasPrefix(string(s), roomPrefix) }
+
+// RoomStream returns the stream id of a room other than the lobby.
+func RoomStream(roomID string) StreamID { return StreamID(roomPrefix + roomID) }
+
+// RoomIDFromStream extracts the room id from a room stream id.
+func RoomIDFromStream(s StreamID) (string, bool) {
+	if !IsRoom(s) {
+		return "", false
+	}
+	return string(s)[len(roomPrefix):], true
+}
+
 // Slug is the filesystem-safe stream path component (layout).
 func (s StreamID) Slug() string {
 	if r, ok := PrivateRecipient(s); ok {
@@ -69,6 +88,9 @@ func (s StreamID) Slug() string {
 	}
 	if r, ok := PrivateSentSender(s); ok {
 		return "private-sent/" + sanitizePathComponent(r)
+	}
+	if r, ok := RoomIDFromStream(s); ok {
+		return "rooms/" + sanitizePathComponent(r)
 	}
 	return string(s)
 }
@@ -131,7 +153,7 @@ func KnownStream(s StreamID) bool {
 	case StreamPublic, StreamState, StreamInterventions:
 		return true
 	default:
-		return IsPrivate(s) || IsPrivateSent(s)
+		return IsPrivate(s) || IsPrivateSent(s) || IsRoom(s)
 	}
 }
 
