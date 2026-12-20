@@ -83,6 +83,8 @@ final class EngineRun: ObservableObject, Identifiable {
     @Published var sessionID: String?
     @Published var running = true
     let startedAt = Date()
+    /// What the session's log file held before this run (a resumed session).
+    var earlier: String?
 }
 
 @MainActor
@@ -103,6 +105,7 @@ final class Store: ObservableObject {
     @Published var stateEntries: [StateEntry] = []
     @Published var agentRows: [AgentRow] = []
     @Published var metrics: [(String, String)] = []
+    @Published var metricsRaw: [String: Any] = [:]
     @Published var runs: [EngineRun] = []
     @Published var appLog: String = ""
     @Published var lastError: String?
@@ -208,7 +211,7 @@ final class Store: ObservableObject {
     func reloadSelected() {
         guard let s = selected else {
             publicEvents = []; privateEvents = []; stateEvents = []; systemEvents = []
-            stateEntries = []; agentRows = []; metrics = []
+            stateEntries = []; agentRows = []; metrics = []; metricsRaw = [:]
             return
         }
         let fm = FileManager.default
@@ -256,8 +259,10 @@ final class Store: ObservableObject {
         // Metrics
         if let m = jsonObject(atPath: s.path + "/artifacts/metrics.json") {
             metrics = m.keys.sorted().map { ($0, compactJSON(m[$0])) }
+            metricsRaw = m
         } else {
             metrics = []
+            metricsRaw = [:]
         }
     }
 
@@ -325,12 +330,14 @@ final class Store: ObservableObject {
                     self?.refreshSessions()
                     self?.select(id)
                 }
+                self?.persistLog(run)
             }
         }
-        run.process.terminationHandler = { [weak run] p in
+        run.process.terminationHandler = { [weak run, weak self] p in
             Task { @MainActor in
                 run?.running = false
                 run?.log += "\n[process ended, exit code \(p.terminationStatus)]\n"
+                if let run { self?.persistLog(run) }
             }
         }
         do {
@@ -341,6 +348,29 @@ final class Store: ObservableObject {
         }
         runs.append(run)
         return run
+    }
+
+    /// Engine output is kept per session under the app's folder, so it is
+    /// still there after the app restarts. Session folders are not touched.
+    static func logPath(for sessionID: String) -> String {
+        let dir = EngineManager.supportDir + "/logs"
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        return dir + "/" + sessionID + ".log"
+    }
+
+    func persistLog(_ run: EngineRun) {
+        guard let id = run.sessionID, !id.hasPrefix("__") else { return }
+        let path = Store.logPath(for: id)
+        if run.earlier == nil {
+            let old = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+            run.earlier = old.isEmpty ? "" : old + "\n──────── resumed ────────\n"
+        }
+        try? ((run.earlier ?? "") + run.log).write(toFile: path, atomically: true, encoding: .utf8)
+    }
+
+    func savedLog(for sessionID: String) -> String? {
+        let text = try? String(contentsOfFile: Store.logPath(for: sessionID), encoding: .utf8)
+        return (text ?? "").isEmpty ? nil : text
     }
 
     func stop(_ run: EngineRun) {

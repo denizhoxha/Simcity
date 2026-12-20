@@ -183,10 +183,10 @@ struct SessionDetail: View {
             TabView(selection: $tab) {
                 StageView(session: session).tabItem { Text("Stage") }.tag(5)
                 TranscriptView().tabItem { Text("Conversation") }.tag(0)
-                StateView(session: session).tabItem { Text("World state") }.tag(1)
+                StateView(session: session).tabItem { Text("Session & whiteboard") }.tag(1)
                 AgentsView().tabItem { Text("Agents") }.tag(2)
-                MetricsView().tabItem { Text("Metrics") }.tag(3)
-                LogView(run: run).tabItem { Text("Engine log") }.tag(4)
+                DashboardView(session: session).tabItem { Text("Dashboard") }.tag(3)
+                LogView(run: run, sessionID: session.id).tabItem { Text("Engine log") }.tag(4)
             }
             .padding(8)
         }
@@ -325,22 +325,84 @@ struct EventRow: View {
 struct StateView: View {
     @EnvironmentObject var store: Store
     let session: SessionInfo
+
+    private var facts: [(String, String)] {
+        let cfg = jsonObject(atPath: session.path + "/session.json") ?? [:]
+        let budgets = cfg["budgets"] as? [String: Any] ?? [:]
+        func limit(_ k: String, _ unit: String) -> String? {
+            guard let v = (budgets[k] as? NSNumber)?.doubleValue, v > 0 else { return nil }
+            return "\(v == v.rounded() ? String(Int(v)) : String(v)) \(unit)"
+        }
+        let limits = [limit("max_llm_calls", "calls"), limit("max_tokens", "tokens"), limit("max_cost_usd", "USD"), limit("max_wall_clock_sec", "seconds")].compactMap { $0 }
+        let ended = store.systemEvents.last { $0.type == "lifecycle" }?.payload["reason"] as? String
+        var out: [(String, String)] = [
+            ("Status", session.state == "COMPLETED" ? "Finished" : (store.run(for: session.id)?.running == true ? "Running" : "Paused")),
+        ]
+        if let ended { out.append(("Ended because", ended)) }
+        out += [
+            ("Agents", session.agents.joined(separator: ", ")),
+            ("Limits", limits.isEmpty ? "none" : limits.joined(separator: " · ")),
+            ("Goal", session.goalSummary.isEmpty ? "none" : session.goalSummary),
+            ("Private messages", (cfg["private_channel"] as? Bool ?? true) ? "on" : "off"),
+            ("Carryover memory", session.carryover ? "on" : "off"),
+            ("Same key changed twice", (cfg["conflict_policy"] as? String ?? "lww") == "reject" ? "later write rejected" : "last writer wins"),
+        ]
+        if let pb = cfg["prompt_budget"] as? [String: Any], let total = (pb["total_tokens"] as? NSNumber)?.intValue, total > 0 {
+            out.append(("Prompt budget", "\(total) tokens"))
+        }
+        return out
+    }
+
     var body: some View {
-        if store.stateEntries.isEmpty {
-            ContentUnavailableView("No world state yet", systemImage: "tray",
-                                   description: Text("Agents change it with change_state."))
-        } else {
-            List {
-                Section("Current values") {
-                    ForEach(store.stateEntries) { e in
+        List {
+            Section("Session") {
+                ForEach(facts, id: \.0) { f in
+                    HStack(alignment: .top) {
+                        Text(f.0).foregroundStyle(.secondary).frame(width: 170, alignment: .leading)
+                        Text(f.1).textSelection(.enabled)
+                        Spacer()
+                    }
+                }
+            }
+            if !session.goalKey.isEmpty {
+                Section("Goal progress") {
+                    if store.goalTally.isEmpty {
+                        Text("Nobody has endorsed an outcome yet.").foregroundStyle(.secondary)
+                    }
+                    ForEach(store.goalTally, id: \.value) { t in
                         HStack {
-                            Text(e.key).font(.body.monospaced())
+                            Text(t.value).font(.body.weight(.semibold))
+                            ProgressView(value: min(1, Double(t.agents.count) / Double(max(session.goalNeeded, 1)))).frame(width: 140).tint(.green)
+                            Text("\(t.agents.count) of \(max(session.goalNeeded, 1))").monospacedDigit()
+                            HStack(spacing: -4) { ForEach(t.agents, id: \.self) { a in AvatarView(name: a, size: 22, among: session.agents).help(a) } }
                             Spacer()
-                            Text(e.value).font(.body.monospaced().weight(.semibold))
-                            Text("by \(e.writer)").font(.caption).foregroundStyle(.secondary).frame(width: 170, alignment: .trailing)
                         }
                     }
                 }
+            }
+            Section("Whiteboard (shared state)") {
+                if store.stateEntries.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("Nothing on the whiteboard yet", systemImage: "tray")
+                        Text("Think of the shared state as a whiteboard in the room. Talking does not change it. An agent has to walk up and write a line on it, such as \"decision = province\", and then everyone can see that line.\n\nIn this session the agents only talked and whispered; nobody wrote anything down. That is normal. It fills up when a session has a goal, because agents then record which outcome they support.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+                ForEach(store.stateEntries) { e in
+                    HStack {
+                        Text(e.key).font(.body.monospaced())
+                        Spacer()
+                        Text(e.value).font(.body.monospaced().weight(.semibold))
+                        HStack(spacing: 4) {
+                            if e.writer != "system" { AvatarView(name: e.writer, size: 20, among: session.agents) }
+                            Text(e.writer).font(.caption).foregroundStyle(.secondary)
+                        }
+                        .frame(width: 190, alignment: .trailing)
+                    }
+                }
+            }
+            if !store.stateEvents.isEmpty {
                 Section("History") {
                     ForEach(store.stateEvents.reversed()) { ev in
                         HStack {
@@ -413,36 +475,25 @@ struct AgentsView: View {
     }
 }
 
-struct MetricsView: View {
-    @EnvironmentObject var store: Store
-    @State private var filter = ""
-    var body: some View {
-        if store.metrics.isEmpty {
-            ContentUnavailableView("No metrics yet", systemImage: "chart.bar",
-                                   description: Text("The engine writes them when the session ends."))
-        } else {
-            VStack {
-                TextField("Filter", text: $filter).textFieldStyle(.roundedBorder).frame(maxWidth: 260)
-                List(store.metrics.filter { filter.isEmpty || $0.0.localizedCaseInsensitiveContains(filter) }, id: \.0) { m in
-                    HStack {
-                        Text(m.0).font(.callout.monospaced())
-                        Spacer()
-                        Text(m.1).font(.callout.monospaced().weight(.semibold)).lineLimit(2).textSelection(.enabled)
-                    }
-                }
-            }
-        }
-    }
-}
-
 struct LogView: View {
+    @EnvironmentObject var store: Store
     let run: EngineRun?
+    let sessionID: String
     var body: some View {
-        if let run {
+        if let run, run.running || store.savedLog(for: sessionID) == nil {
             LogBody(run: run)
+        } else if let text = store.savedLog(for: sessionID) {
+            ScrollView {
+                Text(text).font(.caption.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(6)
+            }
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
         } else {
-            ContentUnavailableView("No log", systemImage: "terminal",
-                                   description: Text("Only sessions started or resumed from this app have a log here."))
+            ContentUnavailableView {
+                Label("No engine log for this session", systemImage: "terminal")
+            } description: {
+                Text("The log is what the engine itself printed while running: how it started, its limits, and why it stopped. It is kept for sessions started from this app. This session was started somewhere else, or before the app kept logs.\n\nWhat the agents said and did is on the Stage, Conversation and Dashboard tabs.")
+            }
         }
     }
 }

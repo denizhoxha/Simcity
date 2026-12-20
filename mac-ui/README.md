@@ -32,13 +32,19 @@ completions endpoint for the agents (a local model server works).
   a whisper sends a note across the table; endorsements fill the goal ring;
   reaching the goal puts a trophy on the table. Any session can be replayed
   at 1×, 2× or 4×.
+- **Dashboard.** Headline numbers as tiles that open their details when
+  clicked, activity over time, who did what, the mix of actions, who
+  whispered to whom, speed and memory. Clicking an agent focuses every
+  chart on it; clicking a bar lists what was said at that moment.
 - **Other views.** The conversation (with an observer view of private
-  messages), world state and its history, per-agent counts with the recall
-  probe, metrics, and the engine's log.
+  messages), the session's settings with the shared state and its history,
+  per-agent counts with the recall probe, and the engine's log.
 - **Casts.** Describe a situation and let the model draft the personas, or
   write them by hand.
 
 ![Reactions during a whisper](docs/reactions.jpg)
+
+![The dashboard](docs/dashboard.jpg)
 
 ## Where things are kept
 

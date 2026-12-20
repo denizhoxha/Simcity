@@ -171,8 +171,10 @@ struct StageView: View {
                 // The bottom strip is kept free for the dialogue box.
                 let dialogueStrip: CGFloat = 122
                 let center = CGPoint(x: size.width / 2, y: (size.height - dialogueStrip) / 2 + 10)
-                let radius = CGSize(width: max(130, size.width / 2 - 96), height: max(84, (size.height - dialogueStrip) / 2 - 62))
+                let radius = CGSize(width: max(130, size.width / 2 - 110 - size.width * 0.04), height: max(84, (size.height - dialogueStrip) / 2 - 62 - size.height * 0.03))
                 let spots = positions(center: center, radius: radius)
+                // Characters grow with the stage, so a full-screen window is not mostly empty.
+                let seat = min(128, max(66, min(size.width, size.height - dialogueStrip) / 6.2))
                 ZStack {
                     TimelineView(.animation) { timeline in
                         Canvas { ctx, _ in
@@ -183,6 +185,7 @@ struct StageView: View {
                         .position(center)
                     ForEach(session.agents, id: \.self) { a in
                         CharacterSeat(name: a,
+                                      size: seat,
                                       among: session.agents,
                                       failed: store.agentRows.first { $0.name == a }?.state == "FAILED",
                                       speaking: player.speaker == a,
@@ -193,7 +196,7 @@ struct StageView: View {
                     }
                     if !player.caption.isEmpty {
                         DialogueBox(speaker: player.speaker, among: session.agents, text: player.caption)
-                            .frame(maxWidth: min(680, size.width * 0.86))
+                            .frame(maxWidth: min(980, size.width * 0.8))
                             .position(x: size.width / 2, y: size.height - dialogueStrip / 2 - 2)
                             .id(player.caption)
                             .transition(.asymmetric(insertion: .movingParts.boing(edge: .bottom), removal: .opacity))
@@ -340,6 +343,7 @@ struct StageBackdrop: View {
 // A character at the table, with its name plate and current reaction.
 struct CharacterSeat: View {
     let name: String
+    var size: CGFloat = 66
     let among: [String]
     let failed: Bool
     let speaking: Bool
@@ -351,23 +355,23 @@ struct CharacterSeat: View {
         let color = agentColor(name)
         VStack(spacing: 4) {
             ZStack {
-                AvatarView(name: name, size: 66, among: among)
+                AvatarView(name: name, size: size, among: among)
                     .overlay(Circle().stroke(.white.opacity(speaking ? 0.9 : 0.2), lineWidth: speaking ? 2.5 : 1))
                     .shadow(color: color.opacity(speaking ? 0.9 : 0.25), radius: speaking ? 16 : 5)
                 if endorsed != nil {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 17)).foregroundStyle(.green)
+                        .font(.system(size: size * 0.26)).foregroundStyle(.green)
                         .background(Circle().fill(.black.opacity(0.7)))
-                        .offset(x: 26, y: 22)
+                        .offset(x: size * 0.39, y: size * 0.33)
                         .transition(.movingParts.pop(.green))
                         .help("Endorses \(endorsed ?? "")")
                 }
                 if let emote {
-                    AnimatedEmoji(code: emote.code, size: 30)
-                        .padding(5)
+                    AnimatedEmoji(code: emote.code, size: size * 0.45)
+                        .padding(size * 0.07)
                         .background(Circle().fill(.white))
                         .shadow(color: .black.opacity(0.4), radius: 4, y: 2)
-                        .offset(x: 30, y: -34)
+                        .offset(x: size * 0.45, y: -size * 0.52)
                         .id(emote.id)
                         .transition(.asymmetric(insertion: .movingParts.boing, removal: .movingParts.poof))
                 }
@@ -379,7 +383,7 @@ struct CharacterSeat: View {
             .animation(.spring(response: 0.4, dampingFraction: 0.6), value: endorsed)
             .animation(.spring(response: 0.4, dampingFraction: 0.65), value: emote)
             Text(name)
-                .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                .font(size > 90 ? .callout.weight(.semibold) : .caption.weight(.semibold)).foregroundStyle(.white)
                 .padding(.horizontal, 8).padding(.vertical, 2)
                 .background(Capsule().fill(color.opacity(speaking ? 0.85 : 0.35)))
                 .animation(.easeOut(duration: 0.25), value: speaking)
