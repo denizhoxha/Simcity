@@ -646,6 +646,10 @@ func (r *Runner) agentLoop(ctx context.Context, a *Agent) {
 		default:
 		}
 		if a.state.AgentTerminal() {
+			// Terminal exit (stop, FAILED, done): re-check the R6.2 completion
+			// condition — a FAILED exit never passes through the stop path
+			// that requests the end (D-44).
+			r.requestEndIfAllStopped(ctx)
 			return
 		}
 
@@ -692,6 +696,7 @@ func (r *Runner) agentLoop(ctx context.Context, a *Agent) {
 		r.noteClosingTurn(a) // goal closing-turn accounting (amendment A-09)
 		if err != nil {
 			if errors.Is(err, errAgentDone) {
+				r.requestEndIfAllStopped(ctx)
 				return
 			}
 			// Other cycle errors were handled inside the cycle.

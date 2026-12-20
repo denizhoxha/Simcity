@@ -335,7 +335,15 @@ func (a *Agent) fallbackWait(ctx context.Context, ranges []types.CursorRange, at
 	a.consecutiveFailures++
 	if a.consecutiveFailures >= a.cfg.MaxConsecutiveFailures {
 		a.markFailed(ctx, fmt.Errorf("validation repair exhausted %d times consecutively", a.consecutiveFailures))
+		return nil
 	}
+	// Liveness (R2.4, D-44): the fallback IS a wait, and a wait must leave
+	// a wake path. Without the self-wake an agent that falls back while no
+	// further event is ever committed sleeps forever — and when every agent
+	// is in that state the session deadlocks (observed in the live goal
+	// check, 2026-12-20). The bounded consecutive-failure count above then
+	// does its job and terminates the agent instead.
+	a.q.Mark(queue.WakeSignal{AgentID: a.id, Reason: queue.ReasonSelf})
 	return nil
 }
 

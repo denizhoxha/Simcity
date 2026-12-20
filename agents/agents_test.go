@@ -375,8 +375,54 @@ func TestT11MalformedLLMResponse(t *testing.T) {
 			t.Fatal("invalid LLM output was partially applied (T11 violation)")
 		}
 	}
-	// Graceful shutdown (R6.1): cancelling persists nothing in flight and
-	// the session stays resumable.
+	// Liveness (D-44): the fallback self-wakes, so Ada keeps cycling with
+	// bounded consecutive failures; her script runs dry, the LLM-error path
+	// takes over, and after MaxConsecutiveFailures she is FAILED (R2.9).
+	// With Bo stopped that terminates the session instead of stranding it.
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("session did not complete after bounded fallback failures")
+	}
+	if st := r.Hub().AgentStates()["Ada"]; st != types.AgentFailed {
+		t.Fatalf("Ada state = %s, want FAILED after bounded fallback failures", st)
+	}
+	if st, _ := r.Hub().SessionStatus(); st != types.SessionCompleted {
+		t.Fatalf("session status = %s, want completed", st)
+	}
+}
+
+// T11b: a single malformed response must not strand the agent (R2.4
+// liveness, D-44): the fallback wait self-wakes and the next valid answer
+// is used on the following cycle.
+func TestT11bFallbackWaitSelfWakes(t *testing.T) {
+	dir := t.TempDir()
+	ada := llm.NewScripted(llm.Config{},
+		llm.ScriptedResponse{Content: "not even an action"},
+		llm.ScriptedResponse{Content: sayAction("back on my feet after the fallback")},
+	)
+	bo := llm.NewScripted(llm.Config{}, llm.ScriptedResponse{Content: stopAction()})
+	r := newRunner(t, dir, testRunnerOpts{
+		agents:    []string{"Ada", "Bo"},
+		backends:  map[string]llm.Backend{"Ada": ada, "Bo": bo},
+		maxRepair: 1, // 2 attempts total
+	})
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- r.Run(context.Background()) }()
+
+	waitFor(t, 15*time.Second, "recovery message after the fallback", func() bool {
+		public, _ := r.Hub().Observer().AllPublicEvents(context.Background())
+		for _, ev := range public {
+			if ev.EventType == types.EventMessage && ev.Actor == "Ada" {
+				return true
+			}
+		}
+		return false
+	})
 	r.RequestShutdown()
 	select {
 	case err := <-runDone:
@@ -385,9 +431,6 @@ func TestT11MalformedLLMResponse(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("shutdown did not complete")
-	}
-	if st, _ := r.Hub().SessionStatus(); st == types.SessionCompleted {
-		t.Fatal("session should not complete while Ada is still active")
 	}
 }
 
