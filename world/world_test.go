@@ -686,7 +686,7 @@ func TestWakeLatencyMeasured(t *testing.T) {
 		snap.WakeLatencyP50Ms, snap.WakeLatencyP95Ms)
 }
 
-// Hub-level private isolation (M3 core; full agent-level tests in agents/).
+// Hub-level private isolation (core; full agent-level tests in agents/).
 func TestPrivateIsolationAtHub(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -788,7 +788,7 @@ func TestPrivateIsolationAtHub(t *testing.T) {
 	}
 }
 
-// Whisper network graph export (R5.4, M3).
+// Whisper network graph export (R5.4).
 func TestWhisperGraphExport(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

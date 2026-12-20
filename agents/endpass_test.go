@@ -15,7 +15,7 @@ import (
 	"corridor/types"
 )
 
-// Issue #3: the session-end pass is alive and visible. These tests use a
+// The session-end pass is alive and visible. These tests use a
 // tiny explicit runner config so budgets, the end-pass reserve and the
 // carryover opt-in can be set directly.
 
@@ -83,7 +83,7 @@ func TestEndPassRunsForStoppedAgents(t *testing.T) {
 		t.Fatal("the end pass wrote no note for a stopped agent")
 	}
 	// The metrics artifact on disk is written AFTER the pass, so it shows
-	// the pass outcomes and the carryover count (issue #3).
+	// the pass outcomes and the carryover count.
 	onDisk := readMetricsArtifact(t, dir, r.SessionID())
 	if got, ok := onDisk["end_pass_ran"].(float64); !ok || int(got) != 2 {
 		t.Fatalf("metrics.json end_pass_ran = %v, want 2", onDisk["end_pass_ran"])
@@ -135,7 +135,7 @@ func TestEndPassReserveKeepsTotalWithinLimit(t *testing.T) {
 	dir := t.TempDir()
 	ada := &consolFake{decisions: []string{sayAction("ada-1"), waitAction(60000)}, summary: "s"}
 	bo := &consolFake{decisions: []string{stopAction()}, summary: "s"}
-	// EndPassReserve nil -> automatic (gap 4): one call per agent, but
+	// EndPassReserve nil -> automatic: one call per agent, but
 	// never more than floor(4/4) = 1 — the cap binds, so one agent is
 	// served and the other is counted as skipped_budget.
 	r := newEndPassRunner(t, dir, map[string]llm.Backend{"Ada": ada, "Bo": bo}, func(c *agents.RunnerConfig) {
@@ -271,7 +271,7 @@ func (b *countingBackend) Capabilities() llm.Capabilities { return b.inner.Capab
 func (b *countingBackend) Config() llm.Config             { return b.inner.Config() }
 func (b *countingBackend) calls() int                     { b.mu.Lock(); defer b.mu.Unlock(); return b.n }
 
-// Gap 4: the automatic reserve is one call per agent (two with
+// The automatic reserve is one call per agent (two with
 // carryover), never more than a quarter of the call budget, minimum 1
 // when a limit is set.
 func TestEndPassReserveCap(t *testing.T) {
@@ -294,7 +294,7 @@ func TestEndPassReserveCap(t *testing.T) {
 	}
 }
 
-// Gap 4: 7 agents, a 30-call limit and carryover on -> the automatic
+// 7 agents, a 30-call limit and carryover on -> the automatic
 // reserve is 7 (quarter of the cap, floor(30/4)); the TOTAL call count
 // stays at or below 30 and every agent is served.
 func TestEndPassReserveSevenAgentsLimit30(t *testing.T) {
@@ -342,7 +342,7 @@ func TestEndPassReserveSevenAgentsLimit30(t *testing.T) {
 	}
 }
 
-// Gap 4: when the cap BINDS, the small reserve is what the end pass may
+// When the cap BINDS, the small reserve is what the end pass may
 // still use: decisions stop a quarter early, agents are served in a
 // fixed (name) order and the rest are counted as end_pass_skipped_budget.
 func TestEndPassReserveBindingCap(t *testing.T) {
@@ -393,7 +393,7 @@ func TestEndPassReserveBindingCap(t *testing.T) {
 	}
 }
 
-// Gap 4: an INVALID end-pass answer causes exactly ONE backend call for
+// An INVALID end-pass answer causes exactly ONE backend call for
 // that step (no repair retry); the fallback path is used.
 func TestEndPassInvalidAnswerSingleAttempt(t *testing.T) {
 	dir := t.TempDir()

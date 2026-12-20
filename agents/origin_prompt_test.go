@@ -16,10 +16,10 @@ func changeStateAction(key string, value any) string {
 	return string(b)
 }
 
-// M3 (design v2): every prompt item is labelled by how it was produced —
+// Every prompt item is labelled by how it was produced —
 // witnessed (raw authorized event; a privately received whisper is
 // witnessed), ratified (current state-stream value), inferred (none until
-// M2). The system prompt says once that witnessed means "said", not
+// consolidation). The system prompt says once that witnessed means "said", not
 // "true".
 func TestOriginLabelsInPrompts(t *testing.T) {
 	dir := t.TempDir()

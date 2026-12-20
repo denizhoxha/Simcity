@@ -267,7 +267,7 @@ func (r *FSRecords) AppendRecord(ctx context.Context, category, scope, name stri
 }
 
 // dataPath resolves <root>/<category>/<scope>/<name> for data-dir-scoped
-// records (design v2 M4 carryover).
+// records (carryover).
 func (s *FSStore) dataPath(category, scope, name string) (string, error) {
 	if err := validPathElem(category, false); err != nil {
 		return "", err

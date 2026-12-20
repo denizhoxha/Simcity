@@ -19,12 +19,12 @@ import (
 // streams). Other agents' private events and the observer-only private
 // index are never included (T8).
 //
-// Budget shares (design v2 section 5, owner decision 7): persona, rules,
+// Budget shares: persona, rules,
 // world state and "new events since your last cycle" are never truncated
-// (the new-events section falls back to M1 selection only if it alone
+// (the new-events section falls back to scored selection only if it alone
 // exceeds the window). The remainder is split into fixed shares for
 // private exchanges, the public conversation, consolidated notes and
-// carryover; when a section's candidates exceed its share, M1 selection
+// carryover; when a section's candidates exceed its share, scored selection
 // decides what fits — deterministically, by score.
 
 func (a *Agent) buildPrompt(ctx context.Context, res *world.ReadResult, stats *PromptStats) (string, string) {
@@ -74,7 +74,7 @@ func (a *Agent) systemPrompt() string {
 	return b.String()
 }
 
-// labelLine stamps an origin label (design v2 M3) onto a rendered prompt
+// labelLine stamps an origin label onto a rendered prompt
 // line: "- [witnessed] ...". Labels are a prompt-assembly concern; the
 // human transcript projection stays unlabelled.
 func labelLine(origin types.Origin, line string) string {
@@ -83,7 +83,7 @@ func labelLine(origin types.Origin, line string) string {
 
 // promptSections is the event data a user prompt is assembled from. The
 // live cycle fills it from durable reads; the offline recall probe fills
-// it from an explicitly filtered snapshot (design v2 section 6).
+// it from an explicitly filtered snapshot.
 type promptSections struct {
 	Digest    []types.Event // public stream events (candidates)
 	Recv      []types.Event // own private stream (received)
@@ -94,17 +94,17 @@ type promptSections struct {
 	Triggers  []types.Event // the cycle's trigger events (relevance query)
 	SysTokens int           // estimated tokens of the system prompt
 	// StatsOut, when set (live cycle), receives retrieval/overflow stats
-	// used by the M2 consolidation trigger.
+	// used by the consolidation trigger.
 	StatsOut *PromptStats
 	// BreakdownOut, when set, receives the budget breakdown of THIS
-	// assembly (gap 1). Same code path as the live cycle.
+	// assembly. Same code path as the live cycle.
 	BreakdownOut *PromptBudgetBreakdown
 }
 
-// PromptStats reports what the budgeted assembly did, for the M2
+// PromptStats reports what the budgeted assembly did, for the
 // consolidation trigger and the retrieval metrics.
 type PromptStats struct {
-	OverflowTokens      int // authorized history tokens M1 could not fit
+	OverflowTokens      int // authorized history tokens retrieval could not fit
 	RetrievalCandidates int
 	RetrievalSelected   int
 }
@@ -113,7 +113,7 @@ type PromptStats struct {
 // went. Demand is the estimated tokens of all candidate lines; allocated
 // is what the section got after share redistribution; full/excerpt are
 // what the rendered full-text lines and excerpt lines consumed; left over
-// is the allocation neither used. Gap 1 (issue-gaps): the probe reports
+// is the allocation neither used. The probe reports
 // these per section so it is visible WHY the prompt stops below its total
 // while messages are missing.
 type SectionBudget struct {
@@ -140,7 +140,7 @@ type PromptBudgetBreakdown struct {
 	Notes         SectionBudget `json:"notes"`
 	Carryover     SectionBudget `json:"carryover"`
 	// UnspentTokens is what the assembly STILL could not use after the
-	// tail offer (gap 2): the sections' leftovers net of what the tail
+	// tail offer: the sections' leftovers net of what the tail
 	// spent across sections, plus any carryover leftover. When candidates
 	// are missing, this is the number to compare against the size of the
 	// smallest unrendered excerpt.
@@ -202,7 +202,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	}
 	head.WriteByte('\n')
 
-	// --- session goal section (amendment A-09): a fixed section like the
+	// --- session goal section: a fixed section like the
 	//     world state — never truncated, labelled ratified, counted in the
 	//     fixed-section budget. Rendered ONLY when a goal is configured
 	//     and visible: a session without a goal keeps a byte-identical
@@ -231,8 +231,8 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	}
 
 	// --- new events since the last cycle (never truncated, with one
-	//     documented fallback: M1 selection if they alone exceed the
-	//     window; design section 5) -----------------------------------------
+	//     documented fallback: scored selection if they alone exceed
+	//     the window) -----------------------------------------
 	newEntries := a.newEventEntries(s)
 	newTokens := 0
 	for _, e := range newEntries {
@@ -245,7 +245,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	trigSet := TriggerTermSet(a.id, a.hub.Config().Agents, stateKeys(snap), s.Triggers)
 
 	// --- candidate sets, computed once: the section budgets are allocated
-	//     against their DEMAND first (issue #2). -----------------------------
+	//     against their DEMAND first. -----------------------------
 	pubCands := PublicCandidates(s.Digest)
 	privCands := PrivateCandidates(s.Recv, s.Sent)
 	noteEntries := a.currentNoteEntries(ctx)
@@ -295,8 +295,8 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	}
 
 	// --- carryover: fetched up front so the breakdown can report its
-	//     demand even when the section renders nothing (gap 1) AND its
-	//     share can take part in the redistribution (gap 2) ----------------
+	//     demand even when the section renders nothing AND its
+	//     share can take part in the redistribution ----------------
 	carryOn := a.hub.CarryoverEnabled()
 	var carryEntries []types.CarryoverEntry
 	if carryOn {
@@ -322,7 +322,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	privateBudget, publicBudget, notesBudget, carryBudget := allocateBudgetShares(pb, remainder, privateDemand, publicDemand, demandNotes, carryShare, carryDemand)
 
 	// --- public conversation lines (budget-driven; coverage before depth,
-	//     gap 3: every public message that addresses the agent gets a line —
+	//     Every public message that addresses the agent gets a line —
 	//     full text when it fits, a marked excerpt when it does not; other
 	//     candidates follow by score) ---------------------------------------
 	publicMustCover := func(ev types.Event) bool {
@@ -343,8 +343,8 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		pubLine[id] = true
 	}
 
-	// --- private exchange lines (design v2 M0/M1): the agent's OWN received
-	//     and sent private messages — ALL of them are must-cover (gap 3):
+	// --- private exchange lines: the agent's OWN received
+	//     and sent private messages — ALL of them are must-cover:
 	//     none may silently vanish. Only this agent's streams are read (R2.7);
 	//     a session created before the sender-copy stream existed simply has
 	//     no sent entries — not an error. ------------------------------------
@@ -360,13 +360,13 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		privLine[id] = true
 	}
 
-	// --- consolidated notes lines (design v2 M2): the agent's OWN memory
+	// --- consolidated notes lines: the agent's OWN memory
 	//     index, rendered with the inferred label within its budget share.
 	//     Only the owning agent reads its index (R2.7). -----------------------
 	var notesLines strings.Builder
 	notesUsed, notesOmitted := renderNoteLines(&notesLines, noteEntries, notesBudget)
 
-	// --- tail offer (gap 2): what the sections could not use is offered
+	// --- tail offer: what the sections could not use is offered
 	//     once more, in the order private, public, notes — excerpts first,
 	//     then full text. Deterministic: score order, same pool math.
 	pool := leftover(privateBudget, privTokens+privExcerptToks) +
@@ -393,9 +393,9 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	pubTokens += pubTailFull
 	notesUsed += notesTailToks
 
-	// --- carryover section (design v2 M4, opt-in): the agent's OWN
+	// --- carryover section (opt): the agent's OWN
 	//     cross-session entries, rendered with the inferred label within
-	//     its budget share AND the configured carryover_cap (issue #8).
+	//     its budget share AND the configured carryover_cap.
 	//     Rendered only when the session opted in and there is something
 	//     to carry; only the owning agent reads its file (R2.7, R5.1).
 	//     Not a tail-offer target: it keeps its share and cap.
@@ -461,7 +461,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		s.StatsOut.RetrievalSelected += len(privPlan.full)
 	}
 
-	// --- budget breakdown (gap 1): the exact numbers of THIS assembly, so
+	// --- budget breakdown: the exact numbers of THIS assembly, so
 	//     the probe reports where the budget went instead of an estimate.
 	if s.BreakdownOut != nil {
 		*s.BreakdownOut = PromptBudgetBreakdown{
@@ -508,7 +508,7 @@ func leftover(alloc, used int) int {
 
 // offerTail spends pool tokens inside one selection section: marked
 // excerpts of candidates that have no line at all (best score first),
-// then their full text (gap 2). Candidates that already have a line are
+// then their full text. Candidates that already have a line are
 // never touched; the section budget is NOT a limit here — the pool is the
 // limit, which is the point of the tail offer. Returns the remaining pool
 // and the tokens spent on excerpts / full text. Deterministic.
@@ -556,8 +556,8 @@ func offerTail(buf *strings.Builder, ranked []retrievalCandidate, line map[strin
 	return pool, excerptToks, fullToks
 }
 
-// offerNoteTail spends pool tokens on notes that did not fit their share
-// (gap 2). Returns the remaining pool, how many notes were added and the
+// offerNoteTail spends pool tokens on notes that did not fit their share.
+// Returns the remaining pool, how many notes were added and the
 // tokens they consumed.
 func offerNoteTail(buf *strings.Builder, omitted []types.MemoryEntry, pool int) (int, int, int) {
 	added := 0
@@ -580,18 +580,18 @@ func offerNoteTail(buf *strings.Builder, omitted []types.MemoryEntry, pool int) 
 }
 
 // DefaultCarryoverCapTokens is the fallback hard cap on the carryover
-// section when a session config has no carryover_cap (design v2 section
-// 5: carryover share 10%, cap 500 tokens). Issue #8: the render honours
+// section when a session config has no carryover_cap (carryover share 10%,
+// cap 500 tokens). The render honours
 // the CONFIGURED cap, and entries render newest first.
 const DefaultCarryoverCapTokens = 500
 
 // renderCarryover renders the agent's own cross-session carryover memory.
 // Nothing is rendered when there are no entries; the section is bounded
-// by min(share, configured cap). Entries render NEWEST FIRST (issue #8)
+// by min(share, configured cap). Entries render NEWEST FIRST
 // so the most recent session survives the cap; the newest entry is never
 // skipped — it is truncated to the remaining budget at a word boundary.
 // Entries left out are counted in the metrics and noted in the section.
-// Returns the tokens the rendered lines consumed (gap 1: breakdown).
+// Returns the tokens the rendered lines consumed (breakdown).
 func (a *Agent) renderCarryover(b *strings.Builder, entries []types.CarryoverEntry, budget int) int {
 	if len(entries) == 0 {
 		return 0
@@ -600,7 +600,7 @@ func (a *Agent) renderCarryover(b *strings.Builder, entries []types.CarryoverEnt
 	used := 0
 	rendered := 0
 	omitted := 0
-	for i := len(entries) - 1; i >= 0; i-- { // newest first (issue #8)
+	for i := len(entries) - 1; i >= 0; i-- { // newest first
 		e := entries[i]
 		line := labelLine(types.OriginInferred, fmt.Sprintf("- [%s] %s (carryover %s)", e.Kind, e.Summary, e.MemoryID))
 		toks := EstimateTokens(line)
@@ -611,7 +611,7 @@ func (a *Agent) renderCarryover(b *strings.Builder, entries []types.CarryoverEnt
 			continue
 		}
 		// The newest entry is never skipped: cut it to the remaining
-		// budget at a word boundary (issue #8). Earlier entries that do
+		// budget at a word boundary. Earlier entries that do
 		// not fit are left out and counted.
 		if rendered == 0 {
 			overhead := EstimateTokens(labelLine(types.OriginInferred, fmt.Sprintf("- [%s]  (carryover %s)", e.Kind, e.MemoryID)))
@@ -680,7 +680,7 @@ func (a *Agent) currentNoteEntries(ctx context.Context) []types.MemoryEntry {
 // renderNoteLines renders the notes that fit the budget and returns the
 // tokens they consumed plus the entries left out, in order. The section
 // header, placeholders and the omitted-count note are the caller's job
-// (the tail offer, gap 2, appends inside the section).
+// (the tail offer, appends inside the section).
 func renderNoteLines(b *strings.Builder, entries []types.MemoryEntry, budget int) (used int, omitted []types.MemoryEntry) {
 	for _, e := range entries {
 		line := labelLine(types.OriginInferred, "- "+e.Summary+" (note "+e.MemoryID+")")
@@ -712,7 +712,7 @@ func stateKeys(snap map[string]world.StateView) []string {
 }
 
 // allocateBudgetShares splits the remainder among the four memory
-// sections (issue #2, gap 2): each takes min(its share, its demand); the
+// sections: each takes min(its share, its demand); the
 // tokens a section does not need — including the WHOLE carryover share
 // when the feature is off or the entries fit below it — are released and
 // given to the over-demand sections in the order private, public, notes
@@ -765,14 +765,14 @@ func demandOfCandidates(cands []retrievalCandidate) int {
 	return total
 }
 
-// ExcerptChars is the text length of the excerpt fallback (issue #2).
+// ExcerptChars is the text length of the excerpt fallback.
 const ExcerptChars = 240
 
 // excerptMarker marks a rendered excerpt; the recall probe counts it.
 const excerptMarker = "[excerpt, full text omitted]"
 
 // renderPlanned writes one section's lines in candidate order: full text
-// or marked excerpt, each candidate rendered exactly once (gap 3).
+// or marked excerpt, each candidate rendered exactly once.
 // Returns the tokens the full-text lines and the excerpt lines consumed.
 func renderPlanned(b *strings.Builder, cands []retrievalCandidate, plan coveragePlan) (fullToks, excerptToks int) {
 	for _, c := range cands {
@@ -863,11 +863,11 @@ func (a *Agent) newEventEntries(s promptSections) []newEventEntry {
 	return entries
 }
 
-// legacyProbePrompt reproduces the PRE-STEP-1 prompt builder: the flat
+// legacyProbePrompt reproduces the pre-memory prompt builder: the flat
 // ContextWindow public digest and the post-cursor "new events" section,
 // with NO private exchanges section (a received whisper vanished once the
 // cursor passed it; a sent whisper was never shown at all). It exists
-// only as the recall-probe measurement baseline (design v2 section 6) —
+// only as the recall-probe measurement baseline —
 // the live cycle never uses it.
 func (a *Agent) legacyProbePrompt(digest []types.Event) string {
 	var b strings.Builder

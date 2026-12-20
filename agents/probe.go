@@ -14,7 +14,7 @@ import (
 	"corridor/world"
 )
 
-// Recall probe (design v2 section 6, spec Q2): an OFFLINE, observer-side
+// Recall probe: an OFFLINE, observer-side
 // measurement tool, not part of a session. For a chosen agent and stream
 // position it builds the exact prompt that agent would get, then scores
 // deterministically (no LLM required) whether the text of every private
@@ -33,19 +33,19 @@ type ProbeOptions struct {
 	Personas    map[string]*types.Persona
 	Agent       string
 	PositionSeq int64       // public stream position; <= 0 means end of session
-	Legacy      bool        // score the pre-STEP-1 prompt builder baseline
+	Legacy      bool        // score the pre-memory prompt builder baseline
 	LLM         llm.Backend // optional: LLM-scored questions (flag-gated)
 	// BudgetOverride optionally replaces the session's prompt budget
 	// config (observer experiments: e.g. recency-only weights).
 	BudgetOverride *types.PromptBudgetConfig
 	// TotalTokensOverride changes ONLY the total budget: the shares and
-	// weights stay the session's own (issue #2). Ignored when
+	// weights stay the session's own. Ignored when
 	// BudgetOverride is set.
 	TotalTokensOverride int
 }
 
 // ProbeBreakdown is recall for one event class. Recall counts FULL TEXT
-// presence only; events that render only as a marked excerpt (issue #2)
+// presence only; events that render only as a marked excerpt
 // are counted separately and never in Recall.
 type ProbeBreakdown struct {
 	Total   int      `json:"total"`
@@ -78,7 +78,7 @@ type LLMProbeCounts struct {
 	Unknown int `json:"unknown"`
 	Error   int `json:"error"`
 	// Agreement compares the LLM verdict with VISIBLE: full text, or an
-	// excerpt whose text contains the scored first sentence (gap 5 — a
+	// excerpt whose text contains the scored first sentence (a
 	// first sentence correctly read from an excerpt is an agreement).
 	Agreement int `json:"agreement"`
 	// FullTextAgreement is the old figure: agreement with FULL-TEXT
@@ -98,17 +98,16 @@ type ProbeReport struct {
 	PublicAddressed ProbeBreakdown `json:"public_addressed"`
 	// ReceivedAddressed is the received-private subset whose text names the
 	// agent: the private counterpart of PublicAddressed. Under a binding
-	// budget this is where M1 selection shows up (the design's claim).
+	// budget this is where scored selection shows up.
 	ReceivedAddressed ProbeBreakdown `json:"received_addressed"`
 	LLM               []LLMProbeItem `json:"llm,omitempty"`
 	LLMCounts         LLMProbeCounts `json:"llm_counts"`
 	GeneratedAt       time.Time      `json:"generated_at"`
 	// Budget is the effective prompt budget the probe measured under
-	// (session config, optionally with the observer's total override —
-	// issue #2): the shares and weights are the session's own.
+	// (session config, optionally with the observer's total override): the shares and weights are the session's own.
 	Budget types.PromptBudgetConfig `json:"budget"`
 	// BudgetBreakdown is where the budget actually went in the measured
-	// assembly (gap 1): fixed sections, new events and the four selection
+	// assembly: fixed sections, new events and the four selection
 	// sections with demand / allocated / used / left over. Filled by
 	// assembleUserPrompt itself, never re-computed. nil in legacy mode.
 	BudgetBreakdown *PromptBudgetBreakdown `json:"budget_breakdown,omitempty"`
@@ -194,7 +193,7 @@ func RunProbe(ctx context.Context, opts ProbeOptions) (*ProbeReport, error) {
 
 	// Build the prompt under measurement. The effective budget: the
 	// session's own config (or the documented defaults), with the
-	// observer's total override patching ONLY the total (issue #2).
+	// observer's total override patching ONLY the total.
 	effBudget := a.promptBudget(nil)
 	if opts.BudgetOverride != nil && opts.BudgetOverride.TotalTokens > 0 {
 		effBudget = *opts.BudgetOverride
@@ -285,10 +284,10 @@ func sanitizePathComponent(s string) string {
 }
 
 // name matching (namesAgent / wordContains) lives in names.go and is
-// shared with retrieval salience (issue #7).
+// shared with retrieval salience.
 
 // scorePrivatePresence classifies each event: full text present (recall
-// numerator), present only as a marked excerpt (issue #2), or missing.
+// numerator), present only as a marked excerpt, or missing.
 // Recall keeps its meaning: full text only.
 func scorePrivatePresence(prompt string, evs []types.Event) ProbeBreakdown {
 	out := ProbeBreakdown{Total: len(evs)}
@@ -401,7 +400,7 @@ func llmProbe(ctx context.Context, backend llm.Backend, prompt string, evs []typ
 		if (item.Present && item.Class == "correct") || (!item.Present && item.Class == "unknown") {
 			counts.FullTextAgreement++
 		}
-		// Gap 5: agreement is judged against VISIBLE — full text or an
+		// Agreement is judged against VISIBLE — full text or an
 		// excerpt whose text contains the scored first sentence.
 		visible := item.Present || excerptVisible(prompt, ev, probeAnswerTarget(text))
 		if (visible && item.Class == "correct") || (!visible && item.Class == "unknown") {
@@ -442,7 +441,7 @@ func classifyProbeAnswer(answer, source string) string {
 }
 
 // excerptVisible reports whether the prompt carries a marked excerpt of
-// this event whose text contains the scored target sentence (gap 5): the
+// this event whose text contains the scored target sentence: the
 // text between the event reference and the excerpt marker, normalised.
 func excerptVisible(prompt string, ev types.Event, target string) bool {
 	if target == "" {

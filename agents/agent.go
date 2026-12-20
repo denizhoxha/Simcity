@@ -32,7 +32,7 @@ type Agent struct {
 	sleepUntil          time.Time
 	consecutiveFailures int
 	// closingSkipped marks the current cycle as a closing turn the
-	// budget refused (amendment A-09), so the runner counts it as
+	// budget refused, so the runner counts it as
 	// skipped rather than run.
 	closingSkipped bool
 }
@@ -122,9 +122,9 @@ func (a *Agent) cycle(ctx context.Context) error {
 	//     it lives inside the repair loop below so repair attempts count too.
 
 	// --- decide: prompt + bounded repair on invalid output (R4.4) ----------
-	// Bounded consolidation (design v2 M2): budget-triggered INSIDE the
+	// Bounded consolidation: budget-triggered INSIDE the
 	// agent's own cycle, before the decision call; at most one call per
-	// cycle. Trigger fires only when history M1 could not fit exceeds the
+	// cycle. Trigger fires only when history retrieval could not fit exceeds the
 	// configured threshold.
 	stats := &PromptStats{}
 	sysBase, user := a.buildPrompt(ctx, res, stats)
@@ -156,8 +156,8 @@ func (a *Agent) cycle(ctx context.Context) error {
 			var be *world.ErrBudgetExceeded
 			if errors.As(err, &be) {
 				if a.runner.closingTurnsActive() {
-					// A closing turn the cap refuses is skipped and counted
-					// (amendment A-09); the ending sequence still runs.
+					// A closing turn the cap refuses is skipped and counted;
+					// the ending sequence still runs.
 					a.closingSkipped = true
 					h.RecordClosingTurnSkipped()
 					return errAgentDone

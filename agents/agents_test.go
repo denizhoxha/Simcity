@@ -115,7 +115,7 @@ func runWithTimeout(t *testing.T, r *agents.Runner, d time.Duration) error {
 
 // decisionCalls counts the Complete invocations that are DECISION calls,
 // excluding consolidation requests (the session-end pass makes extra
-// calls now; issue #3).
+// calls now).
 func decisionCalls(b *llm.Scripted) int {
 	n := 0
 	for _, c := range b.Calls() {
@@ -493,7 +493,7 @@ func TestT13CrashAndSessionReconstruction(t *testing.T) {
 	}
 	// The crashed decision was NOT re-decided: recovery resumed from the
 	// persisted lifecycle, so only the two post-recovery DECISION cycles
-	// ran (the session-end pass may add consolidation calls; issue #3).
+	// ran (the session-end pass may add consolidation calls).
 	if n := decisionCalls(ada2); n != 2 {
 		t.Fatalf("post-recovery decision calls = %d, want 2 (recovery must not redo applied work)", n)
 	}
@@ -630,7 +630,7 @@ func TestT14BudgetExhaustion(t *testing.T) {
 	}
 }
 
-// T8: private-message isolation at the agent level (M3): only the recipient
+// T8: private-message isolation at the agent level: only the recipient
 // ever sees whisper content; prompts never leak it; the public log carries
 // the stub only; the observer index and whisper graph are observer-only.
 func TestT8PrivateMessageIsolation(t *testing.T) {
@@ -642,7 +642,7 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 	)
 	bo := llm.NewScripted(llm.Config{},
 		// Order matters: the private exchanges section keeps the note text
-		// in Bo's prompt forever (design v2 M0), so the ack marker — which
+		// in Bo's prompt forever, so the ack marker — which
 		// only ever appears AFTER the first cycle — is matched first.
 		llm.ScriptedResponse{MatchOn: "ack privately received", Content: stopAction()},
 		llm.ScriptedResponse{MatchOn: whisper, Content: sayAction("ack privately received")},
@@ -699,7 +699,7 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 		t.Fatalf("public messages = %d, want 1", messages)
 	}
 
-	// Prompt-context privacy (T8, extended for design v2 M0): the private
+	// Prompt-context privacy (T8): the private
 	// text appears only in the SENDER's prompt (its own sent copy) and the
 	// RECIPIENT's prompt; a third agent never sees it, and the observer
 	// index never enters any prompt.
@@ -716,7 +716,7 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 				// Recipient: whisper content is authorized for Bo.
 				_ = leak
 			case "Ada":
-				// Sender: her OWN sent copy is authorized (design v2 M0).
+				// Sender: her OWN sent copy is authorized.
 				_ = leak
 			default:
 				if leak {
@@ -758,7 +758,7 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 		t.Fatal("whisper text leaked into the public transcript")
 	}
 
-	// Whisper network graph export (R5.4, M3).
+	// Whisper network graph export (R5.4).
 	g, err := obs.ExportWhisperGraph(ctx)
 	if err != nil {
 		t.Fatal(err)

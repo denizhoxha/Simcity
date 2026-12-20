@@ -108,8 +108,8 @@ func (p *Persona) DecisionGuidanceOverride() (string, bool) {
 // Checkpoint is the per-agent recovery checkpoint (R4.3), persisted
 // atomically under <session>/checkpoints/<agent>/checkpoint.json. It
 // identifies lifecycle status, persona version, per-stream cursors,
-// pending/in-progress decision IDs with lifecycle stage, memory refs
-// (M4 hook), and model settings.
+// pending/in-progress decision IDs with lifecycle stage, memory refs,
+// and model settings.
 type Checkpoint struct {
 	SessionID      string           `json:"session_id"`
 	AgentID        string           `json:"agent_id"`
@@ -124,7 +124,7 @@ type Checkpoint struct {
 	MemoryCursors map[string]int64 `json:"memory_cursors,omitempty"`
 	Pending       *PendingDecision `json:"pending,omitempty"`
 	SleepUntil    *time.Time       `json:"sleep_until,omitempty"`
-	MemoryRef     string           `json:"memory_ref,omitempty"` // M4 hook (R4.2), unused in v1
+	MemoryRef     string           `json:"memory_ref,omitempty"` // carryover hook (R4.2), unused in v1
 	ModelSettings ModelSettings    `json:"model_settings"`
 	UpdatedAt     time.Time        `json:"updated_at"`
 	SchemaVersion int              `json:"schema_version"`

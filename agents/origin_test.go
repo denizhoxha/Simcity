@@ -6,8 +6,8 @@ import (
 	"corridor/types"
 )
 
-// Every origin label renders (design v2 M3): the label is stamped onto
-// the rendered prompt line. `inferred` has no producer until M2 (STEP 5);
+// Every origin label renders: the label is stamped onto
+// the rendered prompt line. `inferred` has no producer until consolidation;
 // the type and rendering exist now.
 func TestLabelLinePerOrigin(t *testing.T) {
 	cases := []struct {

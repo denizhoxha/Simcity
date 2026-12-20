@@ -1,0 +1,39 @@
+# Working in this repository
+
+## Writing style for code, docs and history
+
+Write for a reader who has only this repository. Describe what the code does
+and why, in plain terms. Do not reference the process that produced it.
+
+Never put these in code comments, flag help, log messages, test names,
+README or other docs, commit messages or pull request text:
+
+- design document names or versions ("design v2", "draft", "section 5")
+- milestone or step labels ("M0", "M2", "STEP 3", "phase 1")
+- issue, gap or finding numbers ("issue #3", "gap 4")
+- decision or amendment identifiers ("owner decision 3", "A-09", "D-22")
+- who asked for something or when ("by owner decision", dates of decisions)
+- paths to local, unpublished notes (`local-docs/...`)
+
+Write the substance instead. Not "end pass for every agent (issue #3)", but
+"a stopped agent still gets the end pass; it is a runner-level memory
+operation, not an agent cycle".
+
+Commit messages say what changed and why. They may reference a GitHub issue
+or pull request with `Refs #N` on its own line at the end; nothing else from
+the list above.
+
+The README describes current behaviour only: no history, no requirement
+identifiers, no internal labels.
+
+## Checks before committing
+
+```bash
+gofmt -l . && go vet ./... && go test ./... -race
+```
+
+## Constraints
+
+- Go standard library only; one binary, one process.
+- Session data under `corridor-data/` is evidence: never rewrite it. Run
+  experiments in a temporary data directory.

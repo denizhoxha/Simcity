@@ -41,8 +41,8 @@ func PrivateRecipient(s StreamID) (string, bool) {
 	return string(s)[len(privatePrefix):], true
 }
 
-// privateSentPrefix addresses the sender-copy streams (design v2 M0,
-// owner decision 2 — an approved addition to the R3.2 object layout):
+// privateSentPrefix addresses the sender-copy streams (an addition
+// to the R3.2 object layout):
 // "private-sent:<sender>" holds a copy of every private message the
 // sender committed, so the sender can see its own sent text later.
 const privateSentPrefix = "private-sent:"
@@ -88,7 +88,7 @@ const (
 	EventPrivateNoteStub    EventType = "private_note_stub"    // public stub (R5.2)
 	EventPrivateWhisper     EventType = "private_whisper"      // whisper action, private stream only
 	EventPrivateWhisperStub EventType = "private_whisper_stub" // public stub (R5.2)
-	// Sender copies (design v2 M0, owner decision 2): live ONLY under
+	// Sender copies: live ONLY under
 	// events/private-sent/<sender>/, readable by the sender and the
 	// observer; never in the public transcript or any other agent's reads.
 	EventPrivateNoteSent    EventType = "private_note_sent"    // note action, sender copy
@@ -96,7 +96,7 @@ const (
 	EventStateChange        EventType = "state_change"         // world-state mutation (R3.11)
 	EventIntervention       EventType = "intervention"         // external injection (R4.5)
 	EventLifecycle          EventType = "lifecycle"            // session/agent lifecycle (R2.8/R2.9)
-	// Goal-based ending (amendment A-09): durable goal lifecycle events.
+	// Goal-based ending: durable goal lifecycle events.
 	// Control plane like EventLifecycle — they wake no agent.
 	EventGoalReached EventType = "goal_reached" // the session goal holds; the session will end
 	EventGoalHolding EventType = "goal_holding" // the goal holds, waiting out hold_events

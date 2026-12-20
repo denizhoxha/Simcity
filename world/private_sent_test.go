@@ -10,7 +10,7 @@ import (
 	"corridor/world"
 )
 
-// M0 (design v2, owner decision 2): a private message commit writes a
+// A private message commit writes a
 // SENDER COPY to events/private-sent/<sender>/ carrying recipient, text,
 // causation and the original event's ID, with a deterministic event ID
 // derived from the action ID. The sender copy must not wake any agent,
@@ -157,7 +157,7 @@ func TestPrivateSentCrashRecoveryThreeWayCommit(t *testing.T) {
 	// Restart over the same data dir, re-apply the same decision. The
 	// session ID is passed explicitly: session IDs are time-based with
 	// one-second resolution, and resuming without the ID can derive a
-	// different ID when the clock crosses a second (issue #6).
+	// different ID when the clock crosses a second.
 	hub2, _, err := world.BootstrapSession(ctx, world.BootstrapOptions{
 		DataDir: dir, SessionID: hub.SessionID(), Topic: "three-way crash",
 	}, queue.New())
@@ -261,7 +261,7 @@ func TestOldSessionWithoutSentStreamLoads(t *testing.T) {
 
 	// Resume with the created session's ID: without it, a second boundary
 	// between the two calls derives a different time-based session ID
-	// (issue #6, flaky "new session requires agents").
+	// (flaky "new session requires agents").
 	hub2, _, err := world.BootstrapSession(ctx, world.BootstrapOptions{DataDir: dir, SessionID: hub.SessionID(), Topic: "old session"}, queue.New())
 	if err != nil {
 		t.Fatalf("resume old session: %v", err)

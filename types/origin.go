@@ -1,13 +1,13 @@
 package types
 
-// Origin labels (design v2 M3, owner decision 5) mark how a prompt item
+// Origin labels mark how a prompt item
 // was produced, not which stream it came from:
 //
 //	witnessed — a raw event the agent was authorized to see. It records
 //	            that something was said, not that it is true.
 //	ratified  — the current value in the state stream (R3.11); only
 //	            change_state alters shared state.
-//	inferred  — model-produced (M2 consolidation summaries, M4 carryover
+//	inferred  — model-produced (consolidation summaries, carryover
 //	            lessons). "Your own notes (may be wrong)".
 type Origin string
 

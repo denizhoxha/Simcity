@@ -15,7 +15,7 @@ import (
 	"corridor/world"
 )
 
-// M0 (design v2): the prompt gains "## Your private exchanges" listing
+// The prompt gains "## Your private exchanges" listing
 // the private messages the agent received AND sent, in sequence order.
 // The sender sees its own sent text on a later cycle; the recipient still
 // sees a received whisper two or more cycles later; a third agent's
@@ -40,7 +40,7 @@ func TestPrivateExchangesPromptSection(t *testing.T) {
 	// responses so extra coalesced wakes never exhaust the script.
 	bo := llm.NewScripted(llm.Config{},
 		// Order matters: the private exchanges section keeps the secret in
-		// Bo's prompt forever (design v2 M0), so the ack marker — which
+		// Bo's prompt forever, so the ack marker — which
 		// only appears AFTER the first sight of the secret — is matched
 		// before the secret itself.
 		llm.ScriptedResponse{MatchOn: "(no private messages yet)", Content: waitAction(0)},

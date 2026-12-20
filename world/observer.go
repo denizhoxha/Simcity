@@ -54,7 +54,7 @@ func (o *Observer) PrivateIndex() []PrivateIndexEntry {
 	return append([]PrivateIndexEntry(nil), o.h.privateMsgs...)
 }
 
-// WhisperGraph is the whisper network graph export (R5.4, M3):
+// WhisperGraph is the whisper network graph export (R5.4):
 // sender->receiver counts and hub detection.
 type WhisperGraph struct {
 	Edges       map[string]int `json:"edges"` // "From->To" -> count

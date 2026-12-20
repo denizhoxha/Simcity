@@ -13,7 +13,7 @@ import (
 	"corridor/types"
 )
 
-// Bounded consolidation storage (design v2 M2, R4.2): the per-agent
+// Bounded consolidation storage (R4.2): the per-agent
 // memory index <session>/memory/<agent>/index.jsonl is append-only. All
 // access is centralized here (R2.7): an agent's code path can only reach
 // its OWN index through these methods.

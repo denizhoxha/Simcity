@@ -15,7 +15,7 @@ import (
 	"corridor/types"
 )
 
-// Golden regression fixture (goal-based ending work order, verification):
+// Golden regression fixture (sessions without a goal):
 // a session WITHOUT a goal must keep producing byte-identical prompts and
 // event streams across feature changes. The fixture was generated on the
 // pre-change build; run with -update to regenerate deliberately.

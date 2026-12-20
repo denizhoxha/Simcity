@@ -1,7 +1,6 @@
 package world
 
-// Goal-based session ending (local-docs/goal_based_ending_spec.md,
-// amendments A-09/A-10): the world evaluates the session goal after each
+// Goal-based session ending (optional): the world evaluates the session goal after each
 // committed state-relevant event, INSIDE the serialized mutation path
 // (R3.11), so evaluation depends only on committed state events and a
 // replay reaches the goal at the same sequence. The durable goal events

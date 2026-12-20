@@ -21,7 +21,7 @@ func agentsOf(n int) []string {
 func intPtr(n int) *int    { return &n }
 func boolPtr(b bool) *bool { return &b }
 
-// Majority is strictly more than half: 7 -> 4, 6 -> 4 (owner decision 2).
+// Majority is strictly more than half: 7 -> 4, 6 -> 4.
 func TestMajorityCounts(t *testing.T) {
 	if n := types.MajorityEndorsements(agentsOf(7)); n != 4 {
 		t.Fatalf("majority of 7 = %d, want 4", n)

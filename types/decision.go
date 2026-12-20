@@ -37,7 +37,7 @@ type Action struct {
 }
 
 // ValidationResult records deterministic validation outcomes (R4.4,
-// R5.3). LLM-based checks are a deferred hook (M4), never the sole
+// R5.3). LLM-based checks are a deferred hook, never the sole
 // privacy enforcement.
 type ValidationResult struct {
 	OK       bool     `json:"ok"`

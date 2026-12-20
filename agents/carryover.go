@@ -13,7 +13,7 @@ import (
 	"corridor/world"
 )
 
-// Session-end carryover (issue #8): one entry per agent that covers the
+// Session-end carryover: one entry per agent that covers the
 // WHOLE session. The entry is distilled with ONE bounded model call over
 // the agent's current notes (their IDs, summaries and cited events);
 // when that call is refused, fails or times out, the fallback is the

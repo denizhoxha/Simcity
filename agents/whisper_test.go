@@ -33,7 +33,7 @@ func TestT8WhisperActionPrivacy(t *testing.T) {
 	)
 	bo := llm.NewScripted(llm.Config{},
 		// Order matters: the private exchanges section keeps the whisper
-		// text in Bo's prompt forever (design v2 M0), so the ack marker —
+		// text in Bo's prompt forever, so the ack marker —
 		// which only ever appears AFTER the first cycle — is matched first.
 		llm.ScriptedResponse{MatchOn: "ack privately received", Content: stopAction()},
 		llm.ScriptedResponse{MatchOn: secret, Content: sayAction("ack privately received")},
@@ -93,7 +93,7 @@ func TestT8WhisperActionPrivacy(t *testing.T) {
 		t.Fatalf("public whisper stubs = %d, want 1", stubs)
 	}
 
-	// Prompt-context privacy (T8, extended for design v2 M0): the private
+	// Prompt-context privacy (T8): the private
 	// text appears only in the SENDER's prompt (its own sent copy under
 	// "You whispered to ...") and the RECIPIENT's prompt. A third agent
 	// never sees it.

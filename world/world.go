@@ -50,18 +50,18 @@ type SessionConfig struct {
 	Subscriptions  map[string][]string            `json:"subscriptions"` // agent -> keys; missing/"*" = all
 	ModelSettings  map[string]types.ModelSettings `json:"model_settings"`
 	PromptVersion  string                         `json:"prompt_version"`
-	// PromptBudget records the prompt budget / retrieval scoring config
-	// (design v2 section 5). Zero in configs written before this field
+	// PromptBudget records the prompt budget / retrieval scoring config.
+	// Zero in configs written before this field
 	// existed; readers fall back to the documented defaults.
 	PromptBudget types.PromptBudgetConfig `json:"prompt_budget,omitempty"`
 	// Carryover opts the session into cross-session agent memory
-	// (design v2 M4, off by default). CarryoverVersions records, per
+	// (off by default). CarryoverVersions records, per
 	// agent, the version (last memory_id, "" when the file did not
 	// exist) of <data-dir>/memory/<agent>/carryover.jsonl at session
 	// start, so runs are independent and comparable (R5.1).
 	Carryover         bool              `json:"carryover,omitempty"`
 	CarryoverVersions map[string]string `json:"carryover_versions,omitempty"`
-	// Goal is the optional goal-based ending condition (amendment A-09):
+	// Goal is the optional goal-based ending condition:
 	// nil when no goal is configured — such a session behaves exactly as
 	// before (endless, or ended by the R5.6 caps). A session without a
 	// goal writes no "goal" field.
@@ -81,7 +81,7 @@ type BootstrapOptions struct {
 	ModelSettings  map[string]types.ModelSettings
 	PromptVersion  string
 	PromptBudget   types.PromptBudgetConfig
-	// Carryover opts the session into cross-session memory (M4); only
+	// Carryover opts the session into cross-session memory; only
 	// applies to a NEW session (resumes read the durable config).
 	Carryover bool
 	// Goal is the unresolved goal input for a NEW session; it is
@@ -216,7 +216,7 @@ type Hub struct {
 	cfg     SessionConfig
 	store   storage.Store
 	records storage.Records
-	dataRec storage.DataRecords // data-dir-scoped records (M4 carryover); nil if unsupported
+	dataRec storage.DataRecords // data-dir-scoped records (carryover); nil if unsupported
 	q       queue.Queue
 	dataDir string
 
@@ -234,11 +234,11 @@ type Hub struct {
 	budgetCalls    int
 	budgetTokens   int
 	budgetCost     float64
-	endPassReserve int // LLM calls reserved for the session-end pass (issue #3)
+	endPassReserve int // LLM calls reserved for the session-end pass
 	sessionDone    bool
 	endReason      string
 
-	// Goal-based ending state (amendment A-09). All fields under h.mu.
+	// Goal-based ending state. All fields under h.mu.
 	goalReached       bool              // goal_reached committed
 	goalHoldingSince  int64             // commit counter when the hold started; 0 = not holding
 	goalHoldCommits   int               // public/state commits since the hold started
@@ -293,8 +293,8 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 			// World-state index rebuild (R3.12): the current value of
 			// every key comes from its latest committed state event, so a
 			// resumed session sees the same observable world — and goal
-			// evaluation on replay reaches the same result (amendment
-			// A-09: evaluation depends only on committed state events).
+			// evaluation on replay reaches the same result (evaluation
+			// depends only on committed state events).
 			if ev.EventType == types.EventStateChange {
 				var pl types.StateChangePayload
 				if err := json.Unmarshal(ev.Payload, &pl); err == nil {
@@ -302,7 +302,7 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 					h.state[pl.Key] = stateEntry{Value: pl.Value, Seq: o.Seq, CommitSeq: h.commitCounter, Writer: ev.Actor, UpdatedAt: ev.CreatedAt}
 				}
 			}
-			// Durable goal lifecycle events (amendment A-09): a recorded
+			// Durable goal lifecycle events: a recorded
 			// goal_reached means the ending sequence already started —
 			// resume completes it without a second event (R3.6), and a
 			// recorded goal_lost clears any in-memory hold.
@@ -367,7 +367,7 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 			}
 		}
 	}
-	// Resume evaluation (amendment A-09): if the stored goal already
+	// Resume evaluation: if the stored goal already
 	// holds — including the crash window between goal_reached and
 	// COMPLETED — the durable goal_reached event is (re-)committed
 	// idempotently through its deterministic event ID, and a pending
@@ -552,7 +552,7 @@ func (h *Hub) validateEnvelopeLocked(ev *types.Event) error {
 			return errors.New("world: private event recipient must match its stream")
 		}
 	} else if types.IsPrivateSent(ev.StreamID) {
-		// Sender copies (design v2 M0): the stream belongs to the sender;
+		// Sender copies: the stream belongs to the sender;
 		// the recipient field names the original recipient.
 		sender, _ := types.PrivateSentSender(ev.StreamID)
 		if ev.Actor != sender {
@@ -591,7 +591,7 @@ func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
 		}
 		return nil
 	case types.IsPrivateSent(ev.StreamID):
-		return nil // sender copies never wake anyone: the sender is mid-cycle (design v2 M0)
+		return nil // sender copies never wake anyone: the sender is mid-cycle
 	case ev.StreamID == types.StreamPublic, ev.StreamID == types.StreamInterventions:
 		out := make([]string, len(h.cfg.Agents))
 		copy(out, h.cfg.Agents)
@@ -604,7 +604,7 @@ func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
 			return out
 		}
 		// Goal key and endorsement keys wake EVERY agent regardless of
-		// state subscriptions (R3.9 extension, amendment A-09): progress
+		// state subscriptions (R3.9 extension): progress
 		// toward the goal is public to the room.
 		if h.cfg.Goal != nil && (pl.Key == h.cfg.Goal.Key || types.IsEndorseNamespace(pl.Key)) {
 			out := make([]string, len(h.cfg.Agents))
@@ -692,7 +692,7 @@ func (h *Hub) ReadUnread(ctx context.Context, agentID string) (*ReadResult, erro
 
 // ListEventsAfter is an authorized read of one stream after a sequence
 // number. Private streams are readable only by their recipient; a
-// private-sent stream only by its sender (R2.7; design v2 M0). The
+// private-sent stream only by its sender (R2.7). The
 // observer reads streams through its own privileged interface.
 func (h *Hub) ListEventsAfter(ctx context.Context, agentID string, stream types.StreamID, afterSeq int64, limit int) ([]types.Event, error) {
 	if types.IsPrivate(stream) {
@@ -789,7 +789,7 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 		}
 		for _, r := range a.Key {
 			// "/" is allowed ONLY inside the reserved goal endorsement
-			// namespace (checkStateKeyLocked, amendment A-10).
+			// namespace (checkStateKeyLocked).
 			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-' || r == '/') {
 				return validationErr("key", "change_state key may only contain [A-Za-z0-9_./-]")
 			}
@@ -816,8 +816,7 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 }
 
 // checkStateKeyLocked enforces the reserved endorsement namespace rules
-// on a change_state write, centrally and BEFORE any application (R2.3,
-// amendment A-10): keys containing "/" exist only for endorsements of
+// on a change_state write, centrally and BEFORE any application (R2.3): keys containing "/" exist only for endorsements of
 // the configured goal; an agent writes only its OWN endorsement key; an
 // endorsement value is null (withdrawal) or a value the goal allows.
 // Caller must hold h.mu.
@@ -937,7 +936,7 @@ func (h *Hub) ApplyDecision(ctx context.Context, d types.Decision) (ApplyOutcome
 		ev, _, err = h.commitLocked(ctx, h.buildSayEvent(d), queue.ReasonEvent)
 		if err == nil {
 			outcome.Events = append(outcome.Events, ev)
-			// Descriptive leak count (design v2 section 6): a public
+			// Descriptive leak count: a public
 			// message reproducing text from a private event the speaker
 			// RECEIVED is counted, never blocked (persona behaviour).
 			h.notePrivateTextLeakLocked(d.AgentID, d.Action.Text)
@@ -993,8 +992,8 @@ func (h *Hub) buildSayEvent(d types.Decision) types.Event {
 }
 
 // notePrivateTextLeakLocked counts (descriptively) a public message that
-// reproduces text from a private event the speaker received (design v2
-// section 6, string-overlap check). Deterministic: normalized case and
+// reproduces text from a private event the speaker received (string-overlap
+// check). Deterministic: normalized case and
 // whitespace, then a shared contiguous run of at least leakRunLen runes.
 // Nothing is blocked or rewritten — the leak stays visible in the public
 // log and is measured here.
@@ -1045,7 +1044,7 @@ func isPrivateMessageEvent(t types.EventType) bool {
 }
 
 // commitPrivateLocked commits a private message as THREE immutable events
-// in this locked commit (design v2 M0, owner decision 2): the private
+// in this locked commit: the private
 // event under events/private/<recipient>/, the public stub (R3.8, R5.2),
 // and a sender copy under events/private-sent/<sender>/ so the sender
 // sees its own sent text later. The message text lives only in the
@@ -1111,7 +1110,7 @@ func (h *Hub) commitPrivateLocked(ctx context.Context, d types.Decision, outcome
 	}
 	outcome.Events = append(outcome.Events, stub)
 
-	// Sender copy (design v2 M0): same locked commit; wakes nobody; the
+	// Sender copy: same locked commit; wakes nobody; the
 	// sender reads it only through its own authorized stream.
 	sentPL := types.PrivateSentPayload{
 		To:            to,
@@ -1163,12 +1162,12 @@ func (h *Hub) ApplyChangeState(ctx context.Context, agent, key string, value jso
 func (h *Hub) applyChangeStateLocked(ctx context.Context, d types.Decision) (types.Event, error) {
 	key := d.Action.Key
 	if h.goalClosing {
-		// Closing turns (amendment A-09): the outcome cannot be undone.
+		// Closing turns: the outcome cannot be undone.
 		return types.Event{}, errors.New("world: the session goal is reached; world state is final during closing turns")
 	}
 	// Central re-check (R2.3) for every application path — including the
 	// observer's ApplyChangeState, where an intervention may set the goal
-	// key but may NOT endorse on an agent's behalf (amendment A-09).
+	// key but may NOT endorse on an agent's behalf.
 	if err := h.checkStateKeyLocked(d.AgentID, key, d.Action.Value); err != nil {
 		return types.Event{}, err
 	}

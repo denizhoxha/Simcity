@@ -186,7 +186,7 @@ func TestCarryoverWorldAccess(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Issue #8: the session-end carryover is a DISTILLATION over the agent's
+// The session-end carryover is a DISTILLATION over the agent's
 // current notes (one bounded call, valid provenance), with the newest note
 // as fallback when the call is refused/fails; the render is newest-first
 // and never skips the newest entry.
@@ -377,7 +377,7 @@ func TestCarryoverNewestFirstWithConfiguredCap(t *testing.T) {
 	bo := &consolFake{decisions: []string{stopAction()}}
 	pb := agents.DefaultPromptBudget()
 	pb.ConsolidateAbove = 100
-	pb.CarryoverCap = 60 // the configured cap must be honoured (issue #8)
+	pb.CarryoverCap = 60 // the configured cap must be honoured
 	r := newCarryoverRunner(t, dir, "", true, map[string]llm.Backend{"Ada": ada, "Bo": bo}, pb, nil)
 	if err := runWithTimeout(t, r, 30*time.Second); err != nil {
 		t.Fatalf("Run: %v", err)

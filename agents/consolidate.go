@@ -13,8 +13,8 @@ import (
 	"corridor/world"
 )
 
-// Bounded consolidation (design v2 M2, spec Q2, owner decision 3):
-// summaries cover ONLY the history M1 could not fit, produced inside the
+// Bounded consolidation:
+// summaries cover ONLY the history retrieval could not fit, produced inside the
 // agent's own cycle (token-budget triggered) plus one pass at session
 // end. No background loop, no idle timer, no commit-count trigger.
 //
@@ -33,7 +33,7 @@ import (
 
 // ConsolidationPromptVersion identifies the consolidation prompt
 // generation (recorded in every entry, R5.3). v2 shows the agent's
-// current notes so supersession is reachable at all (issue #5): v1 never
+// current notes so supersession is reachable at all: v1 never
 // showed note IDs, so supersedes could only ever be a guess.
 const ConsolidationPromptVersion = "corridor-consolidation-v2"
 
@@ -43,7 +43,7 @@ const ConsolidationPromptVersion = "corridor-consolidation-v2"
 const MaxNoteSummaryChars = 600
 
 // ConsolidationOutcome distinguishes the results of one consolidation
-// pass so no outcome is silent (issue #3): the caller — the session-end
+// pass so no outcome is silent: the caller — the session-end
 // pass especially — can tell "nothing to consolidate" from "the budget
 // refused" from a real failure.
 type ConsolidationOutcome int
@@ -102,7 +102,7 @@ func consolidationStreams(agentID string) []types.StreamID {
 // distinguishes consolidated/reused, nothing-to-do, budget-refused and
 // failed; errors are only infrastructure errors. endPass selects the
 // session-end gate: the call may use the end-pass reserve and never
-// exceeds the full cap (issue #3).
+// exceeds the full cap.
 func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (ConsolidationOutcome, error) {
 	h := a.hub
 	pb := a.promptBudget(nil)
@@ -188,7 +188,7 @@ func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (Consolid
 	// cited by a note the answer supersedes); anything else is rejected.
 	// The v1 rule ("any readable event") let an entry cite an event
 	// outside its window, and the resume-reuse check would then skip a
-	// later window without a summary (issue #5).
+	// later window without a summary.
 	currentNotes := map[string][]string{} // note ID -> provenance, current only
 	for _, e := range entries {
 		if e.Supersedes != "" {
@@ -200,7 +200,7 @@ func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (Consolid
 
 	// --- the consolidation request: raw events + current notes. ----------
 	// The notes section makes supersession reachable: supersedes may name
-	// one of the IDs shown here, and only these (issue #5).
+	// one of the IDs shown here, and only these.
 	var input strings.Builder
 	input.WriteString(ConsolidationMarker + "\n")
 	for _, w := range windows {
@@ -209,7 +209,7 @@ func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (Consolid
 		}
 	}
 	input.WriteString("\n## Your current notes (you may supersede one of these)\n")
-	notesBudget := pb.ConsolidateMaxInput / 4 // fixed sub-budget (issue #5)
+	notesBudget := pb.ConsolidateMaxInput / 4 // fixed sub-budget
 	usedNotes := 0
 	listed := 0
 	if len(currentNotes) == 0 {
@@ -248,7 +248,7 @@ func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (Consolid
 	model := a.backend.Config().Model
 	temperature := a.backend.Config().Temperature
 	var lastErrs []string
-	// The session-end pass makes ONE attempt per step (gap 4): repair
+	// The session-end pass makes ONE attempt per step: repair
 	// retries would eat the small reserve other agents still need; an
 	// invalid answer is counted and the fallback path is used instead.
 	maxAttempts := a.cfg.MaxRepairAttempts + 1
@@ -265,7 +265,7 @@ func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (Consolid
 		if berr != nil {
 			var be *world.ErrBudgetExceeded
 			if errors.As(berr, &be) {
-				return ConsolidationBudgetBlocked, nil // visible, never silent (issue #3)
+				return ConsolidationBudgetBlocked, nil // visible, never silent
 			}
 			return ConsolidationFailed, berr
 		}
@@ -320,7 +320,7 @@ func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (Consolid
 // non-empty summary within the length cap; provenance a non-empty list of
 // event IDs from the CURRENT window (plus events cited by a superseded
 // note); never another memory; supersedes (if given) one of the agent's
-// own current, non-superseded notes (issue #5).
+// own current, non-superseded notes.
 func parseConsolidation(content string, windowIDs map[string]bool, currentNotes map[string][]string, maxSummaryChars int) (types.MemoryEntry, error) {
 	var entry types.MemoryEntry
 	s := strings.TrimSpace(content)

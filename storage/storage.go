@@ -91,7 +91,7 @@ type Records interface {
 
 // DataRecords stores DATA-DIR-scoped records under
 // <data-dir>/<category>/<scope>/<name> — outside any one session. Used
-// for cross-session agent memory (design v2 M4 carryover, R5.1).
+// for cross-session agent memory (carryover, R5.1).
 type DataRecords interface {
 	// AppendDataRecord appends data to <data-dir>/<category>/<scope>/<name>,
 	// creating it if needed; existing bytes are never rewritten.

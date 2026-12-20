@@ -35,7 +35,7 @@ type NoteStubPayload struct {
 }
 
 // PrivateSentPayload is the payload of a sender-copy event
-// (private_note_sent / private_whisper_sent, design v2 M0): the sender's
+// (private_note_sent / private_whisper_sent): the sender's
 // own copy of a private message, carrying the recipient, the text,
 // causation, and the original private event's ID. It lives only under
 // events/private-sent/<sender>/ and is read only by the sender and the
@@ -78,7 +78,7 @@ type LifecyclePayload struct {
 }
 
 // GoalEventPayload is the payload of the goal lifecycle events
-// (goal_reached / goal_holding / goal_lost, amendment A-09): the goal
+// (goal_reached / goal_holding / goal_lost): the goal
 // key, the satisfying value, the endorsing agents and the state sequence
 // that anchored the evaluation.
 type GoalEventPayload struct {

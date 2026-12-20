@@ -12,7 +12,7 @@ import (
 	"corridor/types"
 )
 
-// Cross-session carryover memory (design v2 M4, opt-in): the per-agent
+// Cross-session carryover memory (opt): the per-agent
 // append-only file <data-dir>/memory/<agent>/carryover.jsonl lives OUTSIDE
 // any one session and is written by the session-end consolidation pass.
 // All access is centralized here (R2.7, R5.1): an agent's code path can
@@ -29,7 +29,7 @@ func asDataRecords(store storage.Store) storage.DataRecords {
 // lastCarryoverVersion returns the memory_id of the last entry in the
 // agent's carryover file ("" when the file does not exist or is empty).
 // It is recorded in session.json at session start so runs are
-// independent and comparable (design v2 M4).
+// independent and comparable.
 func lastCarryoverVersion(dr storage.DataRecords, agentID string) (string, error) {
 	data, err := dr.ReadDataRecord("memory", agentID, "carryover.jsonl")
 	if err != nil {
@@ -122,7 +122,7 @@ func (h *Hub) ListCarryover(ctx context.Context, agentID string) ([]types.Carryo
 }
 
 // CarryoverEnabled reports whether the durable session config opted into
-// cross-session memory (design v2 M4).
+// cross-session memory.
 func (h *Hub) CarryoverEnabled() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()

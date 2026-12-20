@@ -36,11 +36,11 @@ const (
 )
 
 // DefaultEndPassTimeout bounds one agent's session-end consolidation
-// pass (issue #3).
+// pass.
 const DefaultEndPassTimeout = 120 * time.Second
 
-// EndPassReserve is the automatic session-end pass reserve (issue #3,
-// gap 4): one call per agent, two when carryover is on (consolidation
+// EndPassReserve is the automatic session-end pass reserve:
+// one call per agent, two when carryover is on (consolidation
 // plus distillation) — but never more than a quarter of the session
 // call budget (rounded down, minimum 1 when a limit is set), so a small
 // session keeps most of its budget for decisions. When the cap binds,
@@ -65,10 +65,10 @@ func EndPassReserve(nAgents int, carryover bool, maxLLMCalls int) int {
 	return cap
 }
 
-// DefaultPromptBudget is the prompt budget / retrieval scoring default
-// (design v2 sections 3/5): the shares are a starting guess to be tuned
+// DefaultPromptBudget is the prompt budget / retrieval scoring default:
+// the shares are a starting guess to be tuned
 // with the recall probe, recorded in the session config at creation.
-// The total is 16000 by owner decision (2026-12-20): on the measured
+// The total is 16000: on the measured
 // 7-agent session 8000 left most addressed public messages as excerpts,
 // 16000 renders nearly everything as full text. A session keeps the
 // total recorded in its own config; only new sessions (and configs
@@ -99,9 +99,9 @@ type RunnerConfig struct {
 	Backends       map[string]llm.Backend    // injected backends (tests/dry runs); nil -> OpenAI-compatible
 	LLM            llm.Config
 	ConflictPolicy string // "lww" (default) | "reject" (R3.11)
-	PrivateChannel bool   // enable the note action (M3 private channel)
+	PrivateChannel bool   // enable the note action (private channel)
 	// Carryover opts the session into cross-session agent memory
-	// (design v2 M4, off by default); recorded in session.json for a NEW
+	// (off by default); recorded in session.json for a NEW
 	// session together with the starting file version per agent.
 	Carryover     bool
 	Budgets       types.Budgets // session execution budgets (R5.6, enforced)
@@ -110,7 +110,7 @@ type RunnerConfig struct {
 
 	MaxRepairAttempts      int // bounded repair on invalid output (R4.4); default 3
 	MaxConsecutiveFailures int // -> agent FAILED (R2.9); default 3
-	ContextWindow          int // legacy public transcript digest size; still accepted for old configs, the public section is budget-driven now (design v2 M1)
+	ContextWindow          int // legacy public transcript digest size; still accepted for old configs, the public section is budget-driven now
 	RetryBackoff           time.Duration
 	SkipLLMCheck           bool // skip the R6.4 endpoint reachability diagnostic
 	// PromptBudget is the prompt budget / retrieval scoring config for a
@@ -118,19 +118,19 @@ type RunnerConfig struct {
 	// On resume the durable session config is authoritative.
 	PromptBudget types.PromptBudgetConfig
 
-	// EndPassReserve sizes the session-end consolidation reserve (issue
-	// #3, extension of R5.6): nil = automatic (EndPassReserve: one call
-	// per agent, two with carryover on — issue #8 — but never more than
-	// a quarter of MaxLLMCalls, gap 4), 0 = off, N = reserve N calls.
+	// EndPassReserve sizes the session-end consolidation reserve
+	// (extension of R5.6): nil = automatic (EndPassReserve: one call
+	// per agent, two with carryover on, but never more than
+	// a quarter of MaxLLMCalls), 0 = off, N = reserve N calls.
 	// Only the end pass may use the reserve; the total never exceeds
 	// MaxLLMCalls.
 	EndPassReserve *int
-	// EndPassTimeout bounds ONE agent's session-end consolidation pass
-	// (issue #3); a timeout is counted and does not block the other
+	// EndPassTimeout bounds ONE agent's session-end consolidation pass;
+	// a timeout is counted and does not block the other
 	// agents. Zero -> DefaultEndPassTimeout.
 	EndPassTimeout time.Duration
 
-	// Goal is the optional goal-based ending condition (amendment A-09):
+	// Goal is the optional goal-based ending condition:
 	// nil = no goal (the session behaves exactly as before). Unresolved;
 	// it is resolved against the agent list for a NEW session. On resume
 	// the durable session config is authoritative and this is ignored.
@@ -186,7 +186,7 @@ type Runner struct {
 	wg        sync.WaitGroup
 	crash     error
 
-	// Goal-based ending (amendment A-09): the watcher observes a reached
+	// Goal-based ending: the watcher observes a reached
 	// goal, runs the optional closing turns and requests the end.
 	goalMu         sync.Mutex
 	goalHandled    bool
@@ -233,9 +233,9 @@ func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 		return nil, err
 	}
 
-	// Goal-based ending (amendment A-09): startup log — the resolved goal
-	// in one line, the flags-ignored note on resume, and the owner's
-	// warning when a goal is set with no cap of any kind (decision 6).
+	// Goal-based ending: startup log — the resolved goal
+	// in one line, the flags-ignored note on resume, and the
+	// warning when a goal is set with no cap of any kind.
 	if !created && cfg.Goal != nil {
 		log.Printf("corridor: session %s resumed; the stored goal is authoritative — goal flags are ignored", hub.SessionID())
 	}
@@ -247,14 +247,14 @@ func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 		}
 	}
 
-	// Session-end pass reserve (issue #3, extension of R5.6): decision
+	// Session-end pass reserve (extension of R5.6): decision
 	// calls stop early when a call budget is set, and only the end pass
 	// may use the reserve. Configurable; 0 turns it off. Run-level,
 	// never persisted in session.json.
 	if cfg.EndPassReserve != nil {
 		hub.SetEndPassReserve(*cfg.EndPassReserve)
 	} else if cfg.Budgets.MaxLLMCalls > 0 {
-		// Gap 4: the automatic reserve never takes more than a quarter of
+		// The automatic reserve never takes more than a quarter of
 		// the call budget — a small session must not lose most of its
 		// decisions to the end pass. When the cap binds, agents are
 		// served in a fixed (name) order and the rest are counted as
@@ -365,7 +365,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		go r.agentLoop(r.runCtx, a)
 	}
 
-	// Goal watcher (amendment A-09): observes the reached goal and runs
+	// Goal watcher: observes the reached goal and runs
 	// the ending sequence (closing turns, then requestEnd). A resumed
 	// session with a stored goal that already holds goes straight to the
 	// end — closing turns are never repeated across restarts.
@@ -418,10 +418,10 @@ func (r *Runner) Run(ctx context.Context) error {
 		return nil
 	}
 	r.q.Close()
-	// Session-end ordering (design v2 M2, owner decision 3): metrics are
+	// Session-end ordering: metrics are
 	// written, then ONE bounded consolidation pass per non-FAILED agent,
 	// then metrics are written AGAIN so the artifact shows what the pass
-	// did (issue #3), and only then is the session marked terminal — and
+	// did, and only then is the session marked terminal — and
 	// only when an end was actually requested (all agents done or an
 	// explicit request). A crash or graceful shutdown leaves the session
 	// resumable and skips both; a plain agent-exit without an end request
@@ -448,9 +448,9 @@ func (r *Runner) endRequested() bool {
 }
 
 // runEndConsolidation runs the session-end consolidation pass: one
-// bounded pass per agent that is not FAILED (issue #3 — a STOPPED agent
+// bounded pass per agent that is not FAILED (a STOPPED agent
 // still gets the pass; it is a runner-level memory operation, not an
-// agent cycle), each bounded in time, then — for opt-in sessions (M4) —
+// agent cycle), each bounded in time, then — for opt-in sessions —
 // one carryover entry per agent. Every outcome is counted in the metrics
 // and logged; a consolidation failure never skips the carryover write
 // (carryover needs no model call).
@@ -465,7 +465,7 @@ func (r *Runner) runEndConsolidation(ctx context.Context) {
 		log.Printf("corridor: session %s end pass %s: %s", r.hub.SessionID(), a.id, outcome)
 		if r.hub.CarryoverEnabled() {
 			// The carryover write is bounded in its own window and never
-			// skipped by the consolidation outcome (issue #3/#8): the
+			// skipped by the consolidation outcome (/#8): the
 			// distillation uses the end-pass reserve; refusal, failure or
 			// timeout falls back to the newest current note.
 			carryCtx, cancel := context.WithTimeout(ctx, r.cfg.EndPassTimeout)
@@ -481,7 +481,7 @@ func (r *Runner) runEndConsolidation(ctx context.Context) {
 // runAgentEndPass runs one agent's end-of-session consolidation pass with
 // the configured per-agent timeout and returns the outcome name for the
 // metrics. The pass may use the end-pass reserve; if any budget refuses
-// it, the pass is skipped and counted (never silent, issue #3).
+// it, the pass is skipped and counted (never silent).
 func (r *Runner) runAgentEndPass(ctx context.Context, a *Agent) string {
 	passCtx, cancel := context.WithTimeout(ctx, r.cfg.EndPassTimeout)
 	defer cancel()
@@ -497,7 +497,7 @@ func (r *Runner) runAgentEndPass(ctx context.Context, a *Agent) string {
 }
 
 // writeCarryover writes ONE carryover entry per agent covering the whole
-// session (design v2 M4, issue #8): a distillation call over the agent's
+// session: a distillation call over the agent's
 // current notes when it is affordable, otherwise the newest current note
 // as fallback — cut to the length cap only if it was written before the
 // cap existed. Existing carryover files are only appended to, never
@@ -523,7 +523,7 @@ func (r *Runner) writeCarryover(ctx context.Context, a *Agent) error {
 	summary := src.Summary
 	if n := utf8.RuneCountInString(summary); n > MaxNoteSummaryChars {
 		// Legacy note written before the cap existed: cut it so the
-		// entry can render at the carryover cap (issue #8).
+		// entry can render at the carryover cap.
 		summary = cutSummaryToRunes(summary, MaxNoteSummaryChars-4)
 	}
 	if err := r.hub.AppendCarryover(ctx, a.id, types.CarryoverEntry{
@@ -601,7 +601,7 @@ func (r *Runner) requestEnd(ctx context.Context, reason string) {
 	}
 	// The terminal transition is deferred to Run (finalizeSession) so the
 	// session-end consolidation pass happens after metrics and BEFORE the
-	// session is marked terminal (owner decision 3).
+	// session is marked terminal.
 	r.endMu.Lock()
 	if r.endReason == "" {
 		r.endReason = reason
@@ -689,7 +689,7 @@ func (r *Runner) agentLoop(ctx context.Context, a *Agent) {
 		}
 
 		err := a.cycle(ctx)
-		r.noteClosingTurn(a) // goal closing-turn accounting (amendment A-09)
+		r.noteClosingTurn(a) // goal closing-turn accounting
 		if err != nil {
 			if errors.Is(err, errAgentDone) {
 				return
@@ -776,7 +776,7 @@ func goalSummary(g *types.GoalConfig) string {
 		g.ConditionText(), g.Endorsements, g.HoldEvents, g.ClosingTurns, g.Visible)
 }
 
-// watchGoal observes the goal-based ending condition (amendment A-09):
+// watchGoal observes the goal-based ending condition:
 // when the hub reports the goal reached, the ending sequence runs — the
 // optional closing turns, then requestEnd with the goal reason. It also
 // covers the resume case: a resumed session whose stored goal already
@@ -920,7 +920,7 @@ func (r *Runner) closingTurnsActive() bool {
 }
 
 // goalStatusSuffix renders the goal status appended to a budget end
-// reason (amendment A-09): e.g.
+// reason: e.g.
 // "(goal not reached: 2 of 4 endorsements)".
 func (r *Runner) goalStatusSuffix() string {
 	prog := r.hub.GoalProgress()
