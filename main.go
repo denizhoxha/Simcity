@@ -42,18 +42,18 @@ func main() {
 		maxCost        = flag.Float64("max-cost", 0, "session budget: max estimated USD cost (0 = unlimited)")
 		maxWallClock   = flag.Float64("max-wall-clock", 0, "session budget: max wall-clock seconds (0 = unlimited)")
 		conflictPolicy = flag.String("conflict-policy", "lww", "world-state conflict policy: lww | reject (R3.11)")
-		privateCh      = flag.Bool("private", true, "enable the private note channel (M3)")
-		carryoverCh    = flag.Bool("carryover", false, "opt into cross-session carryover memory (M4, design v2)")
+		privateCh      = flag.Bool("private", true, "enable the private note channel")
+		carryoverCh    = flag.Bool("carryover", true, "cross-session carryover memory for new sessions (-carryover=false to disable)")
 		skipLLMCheck   = flag.Bool("skip-llm-check", false, "skip the LLM endpoint reachability diagnostic (R6.4)")
 		maxRepair      = flag.Int("max-repair", 3, "bounded repair attempts on invalid LLM output (R4.4)")
-		probeSession   = flag.String("probe", "", "offline recall probe: run against an existing session id and exit (design v2 section 6)")
+		probeSession   = flag.String("probe", "", "offline recall probe: run against an existing session id and exit")
 		probeAgent     = flag.String("probe-agent", "", "probe: agent to measure (required with -probe)")
 		probePosition  = flag.Int64("probe-position", 0, "probe: public stream position; 0 = end of session")
-		probeLegacy    = flag.Bool("probe-legacy", false, "probe: score the pre-STEP-1 prompt builder baseline")
-		probeTotal     = flag.Int("probe-total-tokens", 0, "probe: override the prompt budget total (0 = session config); observer experiment for M1 selection")
+		probeLegacy    = flag.Bool("probe-legacy", false, "probe: score the prompt builder baseline")
+		probeTotal     = flag.Int("probe-total-tokens", 0, "probe: override the prompt budget total (0 = session config); observer experiment for retrieval selection")
 		probeLLM       = flag.Bool("probe-llm", false, "probe: also score with the LLM endpoint (-llm-url)")
-		consAbove      = flag.Int("consolidate-above", 0, "new sessions only: override the in-cycle consolidation trigger (tokens; 0 = default 1500); observer experiment for M2 supersession")
-		goalFlag       = flag.String("goal", "", "optional session goal, simple form 'key=value' (string value): the session ends when the goal holds (amendment A-09)")
+		consAbove      = flag.Int("consolidate-above", 0, "new sessions only: override the in-cycle consolidation trigger (tokens; 0 = default 1500); observer experiment for supersession")
+		goalFlag       = flag.String("goal", "", "optional session goal, simple form 'key=value' (string value): the session ends when the goal holds")
 		goalFile       = flag.String("goal-file", "", "optional session goal from a JSON file (full object; -goal and -goal-file are mutually exclusive)")
 		goalEndorse    = flag.String("goal-endorsements", "", "goal endorsements: N | all | majority (default: majority when a goal is set)")
 	)
@@ -79,7 +79,7 @@ func main() {
 		personas = filtered
 	}
 
-	// Offline recall probe (design v2 section 6): observer-side, not part
+	// Offline recall probe: observer-side, not part
 	// of a session; exits after writing the artifact.
 	if *probeSession != "" {
 		if *probeAgent == "" {
@@ -95,7 +95,7 @@ func main() {
 		}
 		if *probeTotal > 0 {
 			// Patch ONLY the total: the session's own shares and weights
-			// stay in force (issue #2).
+			// stay in force.
 			opts.TotalTokensOverride = *probeTotal
 		}
 		if *probeLLM {
@@ -143,7 +143,7 @@ func main() {
 		},
 	}
 	if *consAbove > 0 {
-		// Observer experiment (M2 supersession): the trigger threshold is
+		// Observer experiment (supersession): the trigger threshold is
 		// part of the prompt budget config recorded for a NEW session; on
 		// resume the durable session config stays authoritative.
 		pb := agents.DefaultPromptBudget()
@@ -151,7 +151,7 @@ func main() {
 		cfg.PromptBudget = pb
 	}
 
-	// Goal-based ending (amendment A-09): flags for NEW sessions only; on
+	// Goal-based ending: flags for NEW sessions only; on
 	// resume the stored goal is authoritative (the runner logs this).
 	if *goalFlag != "" && *goalFile != "" {
 		log.Fatalf("corridor: use -goal or -goal-file, not both")
