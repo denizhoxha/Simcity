@@ -134,6 +134,43 @@ and a descriptive `private_text_leaks` count (public messages that reproduce
 received private text — measured, never blocked). See
 `local-docs/spec_amendment_memory.md` for the deviations this build records.
 
+## Ending a session
+
+A session ends in one of three ways. **Endless** (the default): agents run
+until they all stop or you stop the process.
+
+```bash
+./corridor -topic "..." -personas personas-at-crisis
+```
+
+**Capped**: a budget cap (R5.6) is the safety net; whichever cap binds ends
+the session with its reason.
+
+```bash
+./corridor -topic "..." -max-llm-calls 60
+```
+
+**Goal** (optional): a declared goal — a condition on world state — is the
+third ending condition. The session ends when the cabinet has decided, not
+when the money runs out; caps stay as a backstop and whichever comes first
+wins (a cap-first end reports the goal status in its reason).
+
+```bash
+./corridor -topic "..." -goal 'decision=ratified' -max-llm-calls 120
+./corridor -topic "..." -goal-file goal.json   # one_of / exists, endorsements, hold, closing turns
+```
+
+A goal holds when the goal key has an allowed value (`equals`, `one_of` or
+`exists`) and enough agents have endorsed that same value by writing the
+reserved key `<goal key>/endorse/<your name>` (`-goal-endorsements
+N|all|majority`, default `majority`; `1` keeps the simple form where one
+write ends the session). Endorsing is an ordinary `change_state` — there is
+no new verb — an agent writes only its own endorsement key, and an
+endorsement for a superseded value stops counting. When the goal holds,
+each agent gets one closing turn, then the session ends with a reason like
+goal: decision = "province" endorsed by 4. See
+`local-docs/goal_based_ending_spec.md`.
+
 ## Personas
 
 Persona folders live in `personas-at-crisis/`. The current set is a
@@ -175,6 +212,8 @@ Useful flags:
 | `-probe-position`, `-probe-total-tokens`, `-probe-llm`, `-probe-legacy` | probe options (see *Agent memory*) |
 | `-max-llm-calls`, `-max-tokens`, `-max-cost`, `-max-wall-clock` | session caps, 0 = unlimited; exhaustion ends the session durably |
 | `-consolidate-above` | new sessions only: in-cycle consolidation trigger in tokens (default 1500) |
+| `-goal`, `-goal-file` | optional session goal (see *Ending a session*); stored goal wins on resume |
+| `-goal-endorsements` | goal endorsements: `N`, `all` or `majority` (default `majority`) |
 | `-conflict-policy` | world-state conflict policy, `lww` (default) or `reject` |
 | `-llm-key-env` | name of the environment variable holding the endpoint API key |
 | `-temperature`, `-max-repair` | sampling temperature (0.7); repair attempts on invalid model output (3) |
