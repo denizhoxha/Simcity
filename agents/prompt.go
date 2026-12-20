@@ -260,83 +260,146 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		remainder = avail
 	}
 
-	privateBudget, publicBudget, notesBudget := allocateBudgetShares(pb, remainder, demandOfCandidates(privCands), demandOfCandidates(pubCands), demandNotes)
-	publicDemand := demandOfCandidates(pubCands)
-	privateDemand := demandOfCandidates(privCands)
-
 	// --- carryover: fetched up front so the breakdown can report its
-	//     demand even when the section renders nothing (gap 1) ---------------
+	//     demand even when the section renders nothing (gap 1) AND its
+	//     share can take part in the redistribution (gap 2) ----------------
 	carryOn := a.hub.CarryoverEnabled()
 	var carryEntries []types.CarryoverEntry
 	if carryOn {
 		carryEntries, _ = a.hub.ListCarryover(ctx, a.id) // an unreadable file renders nothing
 	}
-	carryBudget := 0
+	carryCap := pb.CarryoverCap
+	if carryCap <= 0 {
+		carryCap = DefaultCarryoverCapTokens
+	}
+	carryShare := int(pb.CarryoverShare * float64(remainder))
+	if carryShare > carryCap {
+		carryShare = carryCap
+	}
 	carryDemand := 0
 	if carryOn {
-		carryBudget = int(pb.CarryoverShare * float64(remainder))
-		capTokens := pb.CarryoverCap
-		if capTokens <= 0 {
-			capTokens = DefaultCarryoverCapTokens
-		}
-		if carryBudget > capTokens {
-			carryBudget = capTokens
-		}
 		for _, e := range carryEntries {
 			line := labelLine(types.OriginInferred, fmt.Sprintf("- [%s] %s (carryover %s)", e.Kind, e.Summary, e.MemoryID))
 			carryDemand += EstimateTokens(line)
 		}
 	}
-	carryUsed := 0
+	privateDemand := demandOfCandidates(privCands)
+	publicDemand := demandOfCandidates(pubCands)
+	privateBudget, publicBudget, notesBudget, carryBudget := allocateBudgetShares(pb, remainder, privateDemand, publicDemand, demandNotes, carryShare, carryDemand)
 
-	// --- public conversation (budget-driven; M1 selection on overflow;
-	//     marked excerpts of the best non-fitting candidates with what is
-	//     left of the section's budget — issue #2) --------------------------
-	var b strings.Builder
-	b.WriteString(head.String())
-	b.WriteString("## Public conversation (recent)\n")
+	// --- public conversation lines (budget-driven; M1 selection on
+	//     overflow; marked excerpts of the best non-fitting candidates are
+	//     issue #2). Lines go to their own buffer so the tail offer (gap
+	//     2) can append inside the section. ----------------------------------
+	var pubLines strings.Builder
 	selectedPublic, rankedPublic, _ := selectDetailed(a.id, pb, pubCands, trigSet, publicBudget)
 	pubKeep := eventSet(selectedPublic)
-	renderedPublic := 0
+	pubLine := map[string]bool{}
 	pubTokens := 0
 	for _, c := range pubCands {
 		if pubKeep[c.Event.EventID] {
-			b.WriteString(labelLine(types.OriginWitnessed, c.Line) + "\n")
-			renderedPublic++
+			pubLines.WriteString(labelLine(types.OriginWitnessed, c.Line) + "\n")
+			pubLine[c.Event.EventID] = true
 			pubTokens += EstimateTokens(c.Line)
 		}
 	}
-	pubExcerpts, pubExcerptToks := renderExcerpts(&b, rankedPublic, pubKeep, pubTokens, publicBudget)
-	renderedPublic += pubExcerpts
-	if renderedPublic == 0 {
-		b.WriteString("(nothing yet — the session may be opening; you may initiate)\n")
-	}
-	b.WriteByte('\n')
-	if s.StatsOut != nil {
-		s.StatsOut.OverflowTokens += publicDemand - pubTokens
-		s.StatsOut.RetrievalCandidates += len(pubCands)
-		s.StatsOut.RetrievalSelected += renderedPublic
-	}
+	_, pubExcerptToks := renderExcerpts(&pubLines, rankedPublic, pubKeep, pubTokens, publicBudget, pubLine)
 
-	// --- private exchanges (design v2 M0/M1): the agent's OWN received and
-	//     sent private messages. Only this agent's streams are read (R2.7);
+	// --- private exchange lines (design v2 M0/M1): the agent's OWN received
+	//     and sent private messages. Only this agent's streams are read (R2.7);
 	//     a session created before the sender-copy stream existed simply has
 	//     no sent entries — not an error. ------------------------------------
-	privFullToks, privExcerptToks := a.renderPrivateExchanges(&b, s, pb, trigSet, privCands, privateBudget)
+	var privLines strings.Builder
+	selectedPriv, rankedPriv, _ := selectDetailed(a.id, pb, privCands, trigSet, privateBudget)
+	privKeep := eventSet(selectedPriv)
+	privLine := map[string]bool{}
+	privTokens := 0
+	for _, c := range privCands {
+		if privKeep[c.Event.EventID] {
+			privLines.WriteString(labelLine(types.OriginWitnessed, c.Line) + "\n")
+			privLine[c.Event.EventID] = true
+			privTokens += EstimateTokens(c.Line)
+		}
+	}
+	_, privExcerptToks := renderExcerpts(&privLines, rankedPriv, privKeep, privTokens, privateBudget, privLine)
 
-	// --- consolidated notes (design v2 M2): the agent's OWN memory index,
-	//     rendered with the inferred label within its budget share. Only
-	//     the owning agent reads its index (R2.7). ---------------------------
-	notesUsed := a.renderNotes(&b, noteEntries, notesBudget)
+	// --- consolidated notes lines (design v2 M2): the agent's OWN memory
+	//     index, rendered with the inferred label within its budget share.
+	//     Only the owning agent reads its index (R2.7). -----------------------
+	var notesLines strings.Builder
+	notesUsed, notesOmitted := renderNoteLines(&notesLines, noteEntries, notesBudget)
 
-	// --- carryover memory (design v2 M4, opt-in): the agent's OWN
+	// --- tail offer (gap 2): what the sections could not use is offered
+	//     once more, in the order private, public, notes — excerpts first,
+	//     then full text. Deterministic: score order, same pool math.
+	pool := leftover(privateBudget, privTokens+privExcerptToks) +
+		leftover(publicBudget, pubTokens+pubExcerptToks) +
+		leftover(notesBudget, notesUsed)
+	notesTailAdded := 0
+	var privTailFull, privTailExcerpt, pubTailFull, pubTailExcerpt, notesTailToks int
+	if pool > 0 {
+		var privE, privF int
+		pool, privE, privF = offerTail(&privLines, rankedPriv, privLine, pool)
+		var pubE, pubF int
+		pool, pubE, pubF = offerTail(&pubLines, rankedPublic, pubLine, pool)
+		var added int
+		pool, added, notesTailToks = offerNoteTail(&notesLines, notesOmitted, pool)
+		notesTailAdded = added
+		privTailFull, privTailExcerpt = privF, privE
+		pubTailFull, pubTailExcerpt = pubF, pubE
+	}
+	notesOmittedLeft := len(notesOmitted) - notesTailAdded
+	privExcerptToks += privTailExcerpt
+	privTokens += privTailFull
+	pubExcerptToks += pubTailExcerpt
+	pubTokens += pubTailFull
+	notesUsed += notesTailToks
+
+	// --- carryover section (design v2 M4, opt-in): the agent's OWN
 	//     cross-session entries, rendered with the inferred label within
 	//     its budget share AND the configured carryover_cap (issue #8).
 	//     Rendered only when the session opted in and there is something
 	//     to carry; only the owning agent reads its file (R2.7, R5.1).
-	if carryOn {
-		carryUsed = a.renderCarryover(&b, carryEntries, carryBudget)
+	//     Not a tail-offer target: it keeps its share and cap.
+	var carrySec strings.Builder
+	carryUsed := 0
+	if carryOn && len(carryEntries) > 0 {
+		carryUsed = a.renderCarryover(&carrySec, carryEntries, carryBudget)
 	}
+
+	// --- assemble the final prompt in the documented section order ---------
+	var b strings.Builder
+	b.WriteString(head.String())
+	b.WriteString("## Public conversation (recent)\n")
+	b.WriteString(pubLines.String())
+	if len(pubLine) == 0 {
+		b.WriteString("(nothing yet — the session may be opening; you may initiate)\n")
+	}
+	b.WriteByte('\n')
+	b.WriteString("## Your private exchanges\n")
+	b.WriteString(privLines.String())
+	switch {
+	case len(privCands) == 0:
+		b.WriteString("(no private messages yet)\n")
+	case len(privLine) == 0:
+		b.WriteString("(all private messages are outside the current budget share)\n")
+	default:
+		b.WriteString("These exchanges are private to you. Never quote their text verbatim in the public conversation.\n")
+	}
+	b.WriteByte('\n')
+	b.WriteString("## Your own notes (may be wrong)\n")
+	switch {
+	case len(noteEntries) == 0:
+		b.WriteString("(no notes yet)\n")
+	case notesUsed == 0:
+		b.WriteString("(no current notes)\n")
+	}
+	b.WriteString(notesLines.String())
+	if notesOmittedLeft > 0 {
+		fmt.Fprintf(&b, "(%d older notes are outside the current budget share)\n", notesOmittedLeft)
+	}
+	b.WriteByte('\n')
+	b.WriteString(carrySec.String())
 
 	// --- new events section --------------------------------------------------
 	b.WriteString("## New events since your last cycle\n")
@@ -350,28 +413,113 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		}
 	}
 
+	if s.StatsOut != nil {
+		s.StatsOut.OverflowTokens += publicDemand - pubTokens
+		s.StatsOut.RetrievalCandidates += len(pubCands)
+		s.StatsOut.RetrievalSelected += len(pubLine)
+		s.StatsOut.OverflowTokens += privateDemand - privTokens
+		s.StatsOut.RetrievalCandidates += len(privCands)
+		s.StatsOut.RetrievalSelected += len(selectedPriv)
+	}
+
 	// --- budget breakdown (gap 1): the exact numbers of THIS assembly, so
 	//     the probe reports where the budget went instead of an estimate.
 	if s.BreakdownOut != nil {
-		leftover := func(alloc, full, excerpt int) int {
-			if l := alloc - full - excerpt; l > 0 {
-				return l
-			}
-			return 0
-		}
 		*s.BreakdownOut = PromptBudgetBreakdown{
 			TotalTokens:   pb.TotalTokens,
 			SystemPrompt:  s.SysTokens,
 			FixedSections: EstimateTokens(head.String()),
 			NewEvents:     newTokens,
 			Remainder:     remainder,
-			Private:       SectionBudget{Demand: privateDemand, Allocated: privateBudget, FullText: privFullToks, Excerpt: privExcerptToks, LeftOver: leftover(privateBudget, privFullToks, privExcerptToks)},
-			Public:        SectionBudget{Demand: publicDemand, Allocated: publicBudget, FullText: pubTokens, Excerpt: pubExcerptToks, LeftOver: leftover(publicBudget, pubTokens, pubExcerptToks)},
-			Notes:         SectionBudget{Demand: demandNotes, Allocated: notesBudget, FullText: notesUsed, LeftOver: leftover(notesBudget, notesUsed, 0)},
-			Carryover:     SectionBudget{Demand: carryDemand, Allocated: carryBudget, FullText: carryUsed, LeftOver: leftover(carryBudget, carryUsed, 0)},
+			Private:       SectionBudget{Demand: privateDemand, Allocated: privateBudget, FullText: privTokens, Excerpt: privExcerptToks, LeftOver: leftover(privateBudget, privTokens+privExcerptToks)},
+			Public:        SectionBudget{Demand: publicDemand, Allocated: publicBudget, FullText: pubTokens, Excerpt: pubExcerptToks, LeftOver: leftover(publicBudget, pubTokens+pubExcerptToks)},
+			Notes:         SectionBudget{Demand: demandNotes, Allocated: notesBudget, FullText: notesUsed, LeftOver: leftover(notesBudget, notesUsed)},
+			Carryover:     SectionBudget{Demand: carryDemand, Allocated: carryBudget, FullText: carryUsed, LeftOver: leftover(carryBudget, carryUsed)},
 		}
 	}
 	return b.String()
+}
+
+// leftover returns the tokens of an allocation that neither full text nor
+// excerpts used (never negative).
+func leftover(alloc, used int) int {
+	if l := alloc - used; l > 0 {
+		return l
+	}
+	return 0
+}
+
+// offerTail spends pool tokens inside one selection section: marked
+// excerpts of candidates that have no line at all (best score first),
+// then their full text (gap 2). Candidates that already have a line are
+// never touched; the section budget is NOT a limit here — the pool is the
+// limit, which is the point of the tail offer. Returns the remaining pool
+// and the tokens spent on excerpts / full text. Deterministic.
+func offerTail(buf *strings.Builder, ranked []retrievalCandidate, line map[string]bool, pool int) (int, int, int) {
+	excerptToks := 0
+	for _, c := range ranked {
+		if pool <= 0 {
+			break
+		}
+		if line[c.Event.EventID] {
+			continue
+		}
+		excerpt, ok := excerptLine(c.Event)
+		if !ok {
+			continue
+		}
+		labelled := labelLine(types.OriginWitnessed, excerpt)
+		toks := EstimateTokens(labelled)
+		if toks > pool {
+			continue
+		}
+		buf.WriteString(labelled + "\n")
+		line[c.Event.EventID] = true
+		pool -= toks
+		excerptToks += toks
+	}
+	fullToks := 0
+	for _, c := range ranked {
+		if pool <= 0 {
+			break
+		}
+		if line[c.Event.EventID] {
+			continue
+		}
+		labelled := labelLine(types.OriginWitnessed, c.Line)
+		toks := EstimateTokens(labelled)
+		if toks > pool {
+			continue
+		}
+		buf.WriteString(labelled + "\n")
+		line[c.Event.EventID] = true
+		pool -= toks
+		fullToks += toks
+	}
+	return pool, excerptToks, fullToks
+}
+
+// offerNoteTail spends pool tokens on notes that did not fit their share
+// (gap 2). Returns the remaining pool, how many notes were added and the
+// tokens they consumed.
+func offerNoteTail(buf *strings.Builder, omitted []types.MemoryEntry, pool int) (int, int, int) {
+	added := 0
+	used := 0
+	for _, e := range omitted {
+		if pool <= 0 {
+			break
+		}
+		line := labelLine(types.OriginInferred, "- "+e.Summary+" (note "+e.MemoryID+")")
+		toks := EstimateTokens(line)
+		if toks > pool {
+			continue
+		}
+		buf.WriteString(line + "\n")
+		pool -= toks
+		used += toks
+		added++
+	}
+	return pool, added, used
 }
 
 // DefaultCarryoverCapTokens is the fallback hard cap on the carryover
@@ -472,40 +620,22 @@ func (a *Agent) currentNoteEntries(ctx context.Context) []types.MemoryEntry {
 	return out
 }
 
-// renderNotes renders the agent's own consolidated memory (design v2
-// M2): "## Your own notes (may be wrong)", inferred label, within the
-// notes budget share. Superseded entries are hidden but never deleted
-// (supersede-with-reference); the caller passes the current (non-
-// superseded) entries so the demand estimate and the render agree.
-func (a *Agent) renderNotes(b *strings.Builder, entries []types.MemoryEntry, budget int) int {
-	b.WriteString("## Your own notes (may be wrong)\n")
-	if len(entries) == 0 {
-		b.WriteString("(no notes yet)\n")
-		b.WriteByte('\n')
-		return 0
-	}
-	used := 0
-	rendered := 0
-	omitted := 0
+// renderNoteLines renders the notes that fit the budget and returns the
+// tokens they consumed plus the entries left out, in order. The section
+// header, placeholders and the omitted-count note are the caller's job
+// (the tail offer, gap 2, appends inside the section).
+func renderNoteLines(b *strings.Builder, entries []types.MemoryEntry, budget int) (used int, omitted []types.MemoryEntry) {
 	for _, e := range entries {
 		line := labelLine(types.OriginInferred, "- "+e.Summary+" (note "+e.MemoryID+")")
 		toks := EstimateTokens(line)
 		if used+toks > budget {
-			omitted++
+			omitted = append(omitted, e)
 			continue
 		}
 		used += toks
 		b.WriteString(line + "\n")
-		rendered++
 	}
-	if rendered == 0 {
-		b.WriteString("(no current notes)\n")
-	}
-	if omitted > 0 {
-		fmt.Fprintf(b, "(%d older notes are outside the current budget share)\n", omitted)
-	}
-	b.WriteByte('\n')
-	return used
+	return used, omitted
 }
 
 func eventSet(evs []types.Event) map[string]bool {
@@ -524,60 +654,23 @@ func stateKeys(snap map[string]world.StateView) []string {
 	return keys
 }
 
-func (a *Agent) renderPrivateExchanges(b *strings.Builder, s promptSections, pb types.PromptBudgetConfig, trigSet map[string]struct{}, cands []retrievalCandidate, budget int) (fullToks, excerptToks int) {
-	b.WriteString("## Your private exchanges\n")
-	selected, ranked, _ := selectDetailed(a.id, pb, cands, trigSet, budget)
-	keep := eventSet(selected)
-	rendered := false
-	privTokens := 0
-	for _, c := range cands {
-		if keep[c.Event.EventID] {
-			b.WriteString(labelLine(types.OriginWitnessed, c.Line) + "\n")
-			rendered = true
-			privTokens += EstimateTokens(c.Line)
-		}
-	}
-	// Excerpt fallback (issue #2): what is left of the section's budget
-	// goes to marked excerpts of the best-scoring candidates that did not
-	// fit as full text. Full-text lines are never replaced. Excerpts do
-	// NOT reduce the overflow stat: the full text is still not fitted,
-	// which is what the consolidation trigger measures.
-	fullTokens := privTokens
-	privExcerpts, privExcerptToks := renderExcerpts(b, ranked, keep, privTokens, budget)
-	if s.StatsOut != nil {
-		total := 0
-		for _, c := range cands {
-			total += EstimateTokens(c.Line)
-		}
-		s.StatsOut.OverflowTokens += total - fullTokens
-		s.StatsOut.RetrievalCandidates += len(cands)
-		s.StatsOut.RetrievalSelected += len(selected)
-	}
-	rendered = rendered || privExcerpts > 0
-	if !rendered {
-		if len(cands) == 0 {
-			b.WriteString("(no private messages yet)\n")
-		} else {
-			b.WriteString("(all private messages are outside the current budget share)\n")
-		}
-	} else {
-		b.WriteString("These exchanges are private to you. Never quote their text verbatim in the public conversation.\n")
-	}
-	b.WriteByte('\n')
-	return fullTokens, privExcerptToks
-}
-
-// allocateBudgetShares splits the remainder among the three selection
-// sections (issue #2): each takes min(its share, its demand); the tokens
-// a section does not need are released and given to the over-demand
-// sections in the order private, public, notes (private first when both
-// compete). Carryover is NOT part of the redistribution — it keeps its
-// share and cap. Deterministic for the same inputs.
-func allocateBudgetShares(pb types.PromptBudgetConfig, remainder, demandPrivate, demandPublic, demandNotes int) (priv, pub, notes int) {
+// allocateBudgetShares splits the remainder among the four memory
+// sections (issue #2, gap 2): each takes min(its share, its demand); the
+// tokens a section does not need — including the WHOLE carryover share
+// when the feature is off or the entries fit below it — are released and
+// given to the over-demand sections in the order private, public, notes
+// (private first when both compete). Carryover keeps min(share, cap,
+// demand); it is not a target of the redistribution. Deterministic for
+// the same inputs.
+func allocateBudgetShares(pb types.PromptBudgetConfig, remainder, demandPrivate, demandPublic, demandNotes, carryShare, carryDemand int) (priv, pub, notes, carry int) {
 	priv = int(pb.PrivateShare * float64(remainder))
 	pub = int(pb.PublicShare * float64(remainder))
 	notes = int(pb.NotesShare * float64(remainder))
-	released := 0
+	carry = carryShare
+	if carryDemand < carry {
+		carry = carryDemand
+	}
+	released := carryShare - carry
 	if demandPrivate < priv {
 		released += priv - demandPrivate
 		priv = demandPrivate
@@ -604,7 +697,7 @@ func allocateBudgetShares(pb types.PromptBudgetConfig, remainder, demandPrivate,
 	give(&priv, demandPrivate)
 	give(&pub, demandPublic)
 	give(&notes, demandNotes)
-	return priv, pub, notes
+	return priv, pub, notes, carry
 }
 
 func demandOfCandidates(cands []retrievalCandidate) int {
@@ -627,7 +720,7 @@ const excerptMarker = "[excerpt, full text omitted]"
 // boundary, labelled witnessed like full-text lines. Full-text lines are
 // never replaced. Returns the number of excerpts rendered and the tokens
 // those excerpt lines consumed.
-func renderExcerpts(b *strings.Builder, ranked []retrievalCandidate, keep map[string]bool, used, budget int) (int, int) {
+func renderExcerpts(b *strings.Builder, ranked []retrievalCandidate, keep map[string]bool, used, budget int, marked map[string]bool) (int, int) {
 	n := 0
 	startUsed := used
 	for _, c := range ranked {
@@ -645,6 +738,9 @@ func renderExcerpts(b *strings.Builder, ranked []retrievalCandidate, keep map[st
 		}
 		b.WriteString(labelled + "\n")
 		used += toks
+		if marked != nil {
+			marked[c.Event.EventID] = true
+		}
 		n++
 	}
 	return n, used - startUsed
