@@ -432,10 +432,12 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		}
 		allocs := splitPublicBudget(s.Rooms, publicBudget, a.triggerRoom(s.Triggers), a.roomActivity(s), demands)
 		for _, room := range s.Rooms {
+			var buf strings.Builder
 			rs := roomSection{room: room, cands: PublicCandidates(s.RoomEvents[room]), alloc: allocs[room]}
 			rs.demand = demands[room]
 			rs.plan = planSelection(a.id, pb, rs.cands, trigSet, rs.alloc, publicMustCover)
-			rs.full, rs.excerpt = renderPlanned(&rs.buf, rs.cands, rs.plan)
+			rs.full, rs.excerpt = renderPlanned(&buf, rs.cands, rs.plan)
+			rs.text = buf.String() // the builder stays local: it is never copied
 			rs.lines = map[string]bool{}
 			for id := range rs.plan.full {
 				rs.lines[id] = true
@@ -497,8 +499,10 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 			// could not use their share, in room order.
 			for i := range roomSections {
 				rs := &roomSections[i]
+				var buf strings.Builder
 				var e, f int
-				pool, e, f = offerTail(&rs.buf, rs.plan.ranking, rs.lines, pool)
+				pool, e, f = offerTail(&buf, rs.plan.ranking, rs.lines, pool)
+				rs.text += buf.String()
 				pubTailExcerpt += e
 				pubTailFull += f
 			}
@@ -543,7 +547,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		for i := range roomSections {
 			rs := &roomSections[i]
 			fmt.Fprintf(&b, "### Room %s (members: %s)\n", rs.room, strings.Join(a.hub.RoomMembers(rs.room), ", "))
-			b.WriteString(rs.buf.String())
+			b.WriteString(rs.text)
 			switch {
 			case len(rs.cands) == 0:
 				b.WriteString("(nothing yet — the session may be opening; you may initiate)\n")
@@ -1093,7 +1097,7 @@ type roomSection struct {
 	plan    coveragePlan
 	full    int
 	excerpt int
-	buf     strings.Builder
+	text    string // the rendered lines (a strings.Builder is never copied)
 	lines   map[string]bool
 }
 

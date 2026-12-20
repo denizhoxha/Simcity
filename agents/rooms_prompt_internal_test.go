@@ -75,21 +75,40 @@ func hubFor(t *testing.T, roomsJSON string) *world.Hub {
 
 func TestConsolidationStreamsIncludeRooms(t *testing.T) {
 	// The consolidation window covers exactly the streams the agent can
-	// read: with a rooms declaration its room streams join the list, so
-	// a note may cite (and only may cite) events from them.
+	// read: with a rooms declaration its room streams join the list, and
+	// the public stream appears only for lobby members, so a note may
+	// cite (and only may cite) events from them.
 	plain := &Agent{id: "Ada", hub: hubFor(t, "")}
-	if got := plain.consolidationStreams(); len(got) != 5 {
+	if got := plain.consolidationStreams(); len(got) != 5 || got[0] != types.StreamPublic {
 		t.Fatalf("no-declaration streams = %v", got)
 	}
-	r := &Agent{id: "Ada", hub: hubFor(t, `{"rooms":[{"id":"lobby","members":["Ada","Bo"]},{"id":"cabinet","members":["Ada","Bo"]}]}`)}
+	// Ada is in cabinet and security but NOT in the lobby: no public
+	// stream, both room streams.
+	r := &Agent{id: "Ada", hub: hubFor(t, `{"rooms":[{"id":"lobby","members":["Bo"]},{"id":"cabinet","members":["Ada","Bo"]},{"id":"security","members":["Ada"]}]}`)}
 	got := r.consolidationStreams()
-	var hasRoom bool
+	var hasPublic, hasCabinet, hasSecurity bool
 	for _, s := range got {
-		if s == types.RoomStream("cabinet") {
-			hasRoom = true
+		switch s {
+		case types.StreamPublic:
+			hasPublic = true
+		case types.RoomStream("cabinet"):
+			hasCabinet = true
+		case types.RoomStream("security"):
+			hasSecurity = true
 		}
 	}
-	if !hasRoom || len(got) != 6 {
+	if hasPublic || !hasCabinet || !hasSecurity || len(got) != 6 {
 		t.Fatalf("rooms streams = %v", got)
+	}
+	// Bo is a lobby member: the public stream is back in his window.
+	b := &Agent{id: "Bo", hub: r.hub}
+	var bPublic bool
+	for _, s := range b.consolidationStreams() {
+		if s == types.StreamPublic {
+			bPublic = true
+		}
+	}
+	if !bPublic {
+		t.Fatalf("lobby member's window lacks the public stream")
 	}
 }

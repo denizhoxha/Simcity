@@ -125,10 +125,14 @@ func TestRoomWakeTargets(t *testing.T) {
 	if _, err := hub.ApplyDecision(context.Background(), sayDecision(hub, "Ada", "hi", "cabinet", nil)); err != nil {
 		t.Fatal(err)
 	}
-	// A cabinet message wakes the cabinet's members (Ada and Bo) and
+	// A cabinet message wakes the cabinet's members EXCEPT the speaker
+	// (the speaker is mid-cycle and its own event must not wake it) and
 	// nobody else.
-	if q.Depth("Ada") == 0 || q.Depth("Bo") == 0 {
-		t.Fatalf("cabinet members not woken: Ada=%d Bo=%d", q.Depth("Ada"), q.Depth("Bo"))
+	if q.Depth("Bo") == 0 {
+		t.Fatalf("cabinet member not woken: Bo=%d", q.Depth("Bo"))
+	}
+	if q.Depth("Ada") != 0 {
+		t.Fatalf("speaker Ada woken by her own cabinet message: %d", q.Depth("Ada"))
 	}
 	if q.Depth("Cy") != 0 {
 		t.Fatal("non-member Cy woken by a cabinet message")
@@ -161,8 +165,13 @@ func TestLobbyWakeTargetsFollowDeclaration(t *testing.T) {
 	if _, err := hub.ApplyDecision(context.Background(), d); err != nil {
 		t.Fatal(err)
 	}
-	if q.Depth("Bo") == 0 || q.Depth("Cy") == 0 {
-		t.Fatalf("lobby members not woken: Bo=%d Cy=%d", q.Depth("Bo"), q.Depth("Cy"))
+	// Bo's lobby message wakes the lobby's members except the speaker;
+	// Ada is not a lobby member at all.
+	if q.Depth("Cy") == 0 {
+		t.Fatalf("lobby member not woken: Cy=%d", q.Depth("Cy"))
+	}
+	if q.Depth("Bo") != 0 {
+		t.Fatalf("speaker Bo woken by his own lobby message: %d", q.Depth("Bo"))
 	}
 	if q.Depth("Ada") != 0 {
 		t.Fatal("Ada woken by a lobby message although she is not a lobby member")

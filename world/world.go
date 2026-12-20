@@ -695,6 +695,18 @@ func (h *Hub) dispatchWakesLocked(ev types.Event, reason queue.Reason) {
 	h.metrics.recordWakeSignals(len(targets))
 }
 
+// membersExcept returns the members without one agent (a nil-safe copy;
+// the input slice is never modified).
+func membersExcept(members []string, except string) []string {
+	out := make([]string, 0, len(members))
+	for _, m := range members {
+		if m != except {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
 	if ev.EventType == types.EventLifecycle || types.IsGoalEventType(ev.EventType) {
 		return nil // control plane: no agent wakes
@@ -709,14 +721,16 @@ func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
 	case types.IsPrivateSent(ev.StreamID):
 		return nil // sender copies never wake anyone: the sender is mid-cycle
 	case types.IsRoom(ev.StreamID):
-		// A room message wakes that room's members and nobody else.
+		// A room message wakes the room's members except the speaker:
+		// the speaker is mid-cycle and its own event must not wake it.
 		roomID, _ := types.RoomIDFromStream(ev.StreamID)
-		return append([]string{}, h.cfg.Rooms.MembersOf(roomID)...)
+		return membersExcept(h.cfg.Rooms.MembersOf(roomID), ev.Actor)
 	case ev.StreamID == types.StreamPublic:
 		if h.cfg.Rooms != nil {
 			// With a rooms declaration the public stream is the lobby:
-			// its messages wake the lobby's members only.
-			return append([]string{}, h.cfg.Rooms.MembersOf(types.LobbyRoomID)...)
+			// its messages wake the lobby's members only, and the
+			// speaker is mid-cycle (not woken by its own message).
+			return membersExcept(h.cfg.Rooms.MembersOf(types.LobbyRoomID), ev.Actor)
 		}
 		out := make([]string, len(h.cfg.Agents))
 		copy(out, h.cfg.Agents)

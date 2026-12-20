@@ -92,21 +92,26 @@ type consolidationResponse struct {
 // consolidationStreams lists the streams whose events may enter a
 // consolidation window: everything the agent is authorized to read.
 // Private-sent copies are included: they are the agent's own. With a
-// rooms declaration the agent's room streams are included too — the
-// window (and with it the citable provenance) covers exactly what the
-// agent can read.
+// rooms declaration the public stream belongs to the lobby alone (an
+// agent outside the lobby cannot read it, so it is not listed), and the
+// agent's room streams are included — the window (and with it the
+// citable provenance) covers exactly what the agent can read.
 func (a *Agent) consolidationStreams() []types.StreamID {
-	streams := []types.StreamID{
-		types.StreamPublic, types.StreamState, types.StreamInterventions,
-		types.PrivateStream(a.id), types.PrivateSentStream(a.id),
-	}
-	if a.hub.Config().Rooms != nil {
-		for _, room := range a.hub.RoomsForAgent(a.id) {
-			if room != types.LobbyRoomID {
-				streams = append(streams, types.RoomStream(room))
+	var streams []types.StreamID
+	rooms := a.hub.RoomsForAgent(a.id)
+	if a.hub.Config().Rooms == nil {
+		streams = append(streams, types.StreamPublic)
+	} else {
+		for _, room := range rooms {
+			if room == types.LobbyRoomID {
+				streams = append(streams, types.StreamPublic)
+				continue
 			}
+			streams = append(streams, types.RoomStream(room))
 		}
 	}
+	streams = append(streams, types.StreamState, types.StreamInterventions,
+		types.PrivateStream(a.id), types.PrivateSentStream(a.id))
 	return streams
 }
 
