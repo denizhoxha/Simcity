@@ -103,6 +103,7 @@ final class Store: ObservableObject {
     @Published var stateEntries: [StateEntry] = []
     @Published var agentRows: [AgentRow] = []
     @Published var metrics: [(String, String)] = []
+    @Published var metricsRaw: [String: Any] = [:]
     @Published var runs: [EngineRun] = []
     @Published var appLog: String = ""
     @Published var lastError: String?
@@ -208,7 +209,7 @@ final class Store: ObservableObject {
     func reloadSelected() {
         guard let s = selected else {
             publicEvents = []; privateEvents = []; stateEvents = []; systemEvents = []
-            stateEntries = []; agentRows = []; metrics = []
+            stateEntries = []; agentRows = []; metrics = []; metricsRaw = [:]
             return
         }
         let fm = FileManager.default
@@ -256,8 +257,10 @@ final class Store: ObservableObject {
         // Metrics
         if let m = jsonObject(atPath: s.path + "/artifacts/metrics.json") {
             metrics = m.keys.sorted().map { ($0, compactJSON(m[$0])) }
+            metricsRaw = m
         } else {
             metrics = []
+            metricsRaw = [:]
         }
     }
 
