@@ -211,3 +211,42 @@ func subGoalHub(t *testing.T, in *types.GoalInput) *world.Hub {
 	}
 	return hub
 }
+
+// Endorsement keys must work for real agent names: names contain spaces
+// (and other ordinary punctuation), which the plain-key charset forbids.
+// The agent part of an endorsement key is matched by exact equality with
+// the caller's own agent ID, so it is exempt from the key charset — only
+// printability and the namespace rules apply (amendment A-10 / D-43).
+func TestEndorsementKeyWithSpaceInAgentName(t *testing.T) {
+	in := types.GoalInput{
+		Key:              "decision",
+		OneOf:            []json.RawMessage{json.RawMessage(`"province"`), json.RawMessage(`"all-at-once"`)},
+		EndorsementsSpec: "majority",
+	}
+	hub, _ := bootstrapWithGoal(t, &in, "Beate Meinl-Reisinger", "Klaudia Tanner", "Ada", "Ada\n")
+
+	if _, err := applyDecisionState(t, hub, "Klaudia Tanner", "decision", `"province"`); err != nil {
+		t.Fatalf("goal key write: %v", err)
+	}
+	key := types.EndorsementKey("decision", "Beate Meinl-Reisinger")
+	if err := hub.ValidateAction("Beate Meinl-Reisinger", changeStateAction("Beate Meinl-Reisinger", key, `"province"`)); err != nil {
+		t.Fatalf("own endorsement with a spaced name rejected: %v", err)
+	}
+	if _, err := applyDecisionState(t, hub, "Beate Meinl-Reisinger", key, `"province"`); err != nil {
+		t.Fatalf("own endorsement apply: %v", err)
+	}
+	prog := hub.GoalProgress()
+	if len(prog.Endorsers) != 1 || prog.Endorsers[0] != "Beate Meinl-Reisinger" {
+		t.Fatalf("endorsers = %v, want the spaced name", prog.Endorsers)
+	}
+	// Another agent may not write the spaced key.
+	if err := hub.ValidateAction("Klaudia Tanner", changeStateAction("Klaudia Tanner", key, `"province"`)); err == nil {
+		t.Fatal("foreign endorsement with a spaced name accepted")
+	}
+	// A non-printable agent part stays rejected even when the agent exists.
+	bad := types.EndorsementKey("decision", "Ada\n")
+	err := hub.ValidateAction("Ada\n", changeStateAction("Ada\n", bad, `"province"`))
+	if err == nil || !strings.Contains(err.Error(), "printable") {
+		t.Fatalf("non-printable endorsement agent part: %v", err)
+	}
+}

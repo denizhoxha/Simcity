@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"corridor/queue"
 	"corridor/storage"
@@ -784,14 +785,21 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 		if h.goalClosing {
 			return validationErr("closing_turns", "the session goal is reached; world state is final during closing turns — change_state is closed")
 		}
-		if len(a.Key) == 0 || len(a.Key) > 64 {
-			return validationErr("key", "change_state key must be 1..64 characters")
-		}
-		for _, r := range a.Key {
-			// "/" is allowed ONLY inside the reserved goal endorsement
-			// namespace (checkStateKeyLocked, amendment A-10).
-			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-' || r == '/') {
-				return validationErr("key", "change_state key may only contain [A-Za-z0-9_./-]")
+		if strings.Contains(a.Key, "/") {
+			// Reserved endorsement namespace: the agent part of the key is a
+			// real agent name and may contain spaces and other ordinary
+			// punctuation, so the charset and length pre-checks below do not
+			// apply. checkStateKeyLocked enforces the namespace centrally
+			// (amendment A-10, D-43); the ownership rule is exact equality
+			// with the caller's own agent ID.
+		} else {
+			if len(a.Key) == 0 || len(a.Key) > 64 {
+				return validationErr("key", "change_state key must be 1..64 characters")
+			}
+			for _, r := range a.Key {
+				if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-') {
+					return validationErr("key", "change_state key may only contain [A-Za-z0-9_.-]")
+				}
 			}
 		}
 		if len(a.Value) == 0 {
@@ -832,6 +840,13 @@ func (h *Hub) checkStateKeyLocked(agentID, key string, value json.RawMessage) er
 	gk, agent, ok := types.ParseEndorsementKey(key)
 	if !ok || gk != g.Key {
 		return validationErr("key", "key %q is in the reserved endorsement namespace, which belongs to goal key %q", key, g.Key)
+	}
+	for _, r := range agent {
+		// The agent part carries a real name (spaces allowed), so the key
+		// charset does not apply — but control characters never do (D-43).
+		if !unicode.IsPrint(r) {
+			return validationErr("key", "endorsement key agent part must be printable text")
+		}
 	}
 	if agent != agentID || !h.agentExists(agentID) {
 		return validationErr("permission", "agent %q may write only its own endorsement key %q", agentID, types.EndorsementKey(g.Key, agentID))
