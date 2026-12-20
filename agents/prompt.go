@@ -139,6 +139,12 @@ type PromptBudgetBreakdown struct {
 	Public        SectionBudget `json:"public"`
 	Notes         SectionBudget `json:"notes"`
 	Carryover     SectionBudget `json:"carryover"`
+	// UnspentTokens is what the assembly STILL could not use after the
+	// tail offer (gap 2): the sections' leftovers net of what the tail
+	// spent across sections, plus any carryover leftover. When candidates
+	// are missing, this is the number to compare against the size of the
+	// smallest unrendered excerpt.
+	UnspentTokens int `json:"unspent_tokens"`
 }
 
 // promptBudget resolves the effective budget config: an explicit override
@@ -351,6 +357,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		privTailFull, privTailExcerpt = privF, privE
 		pubTailFull, pubTailExcerpt = pubF, pubE
 	}
+	unspent := pool // net of the tail offer; carryover leftover is added below
 	notesOmittedLeft := len(notesOmitted) - notesTailAdded
 	privExcerptToks += privTailExcerpt
 	privTokens += privTailFull
@@ -369,6 +376,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 	if carryOn && len(carryEntries) > 0 {
 		carryUsed = a.renderCarryover(&carrySec, carryEntries, carryBudget)
 	}
+	unspent += leftover(carryBudget, carryUsed)
 
 	// --- assemble the final prompt in the documented section order ---------
 	var b strings.Builder
@@ -438,6 +446,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 			Public:        SectionBudget{Demand: publicDemand, Allocated: publicBudget, FullText: pubTokens, Excerpt: pubExcerptToks, LeftOver: leftover(publicBudget, pubTokens+pubExcerptToks)},
 			Notes:         SectionBudget{Demand: demandNotes, Allocated: notesBudget, FullText: notesUsed, LeftOver: leftover(notesBudget, notesUsed)},
 			Carryover:     SectionBudget{Demand: carryDemand, Allocated: carryBudget, FullText: carryUsed, LeftOver: leftover(carryBudget, carryUsed)},
+			UnspentTokens: unspent,
 		}
 	}
 	return b.String()

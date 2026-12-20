@@ -597,10 +597,17 @@ func TestProbeBudgetBreakdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"budget_breakdown", "system_prompt_tokens", "fixed_sections_tokens", "new_events_tokens", "remainder_tokens", "demand", "allocated", "full_text_used", "excerpt_used", "left_over"} {
+	for _, key := range []string{"budget_breakdown", "system_prompt_tokens", "fixed_sections_tokens", "new_events_tokens", "remainder_tokens", "demand", "allocated", "full_text_used", "excerpt_used", "left_over", "unspent_tokens"} {
 		if !strings.Contains(string(data), "\""+key+"\"") {
 			t.Fatalf("report JSON lacks %q", key)
 		}
+	}
+	// The unspent pool never exceeds the sum of the section leftovers
+	// (gap 2's done-when compares it against the smallest unrendered
+	// excerpt).
+	leftovers := bd.Private.LeftOver + bd.Public.LeftOver + bd.Notes.LeftOver + bd.Carryover.LeftOver
+	if bd.UnspentTokens > leftovers || bd.UnspentTokens < 0 {
+		t.Fatalf("unspent = %d, want 0..%d", bd.UnspentTokens, leftovers)
 	}
 }
 
