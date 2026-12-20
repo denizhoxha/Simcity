@@ -165,6 +165,7 @@ func main() {
 		if perr != nil {
 			log.Fatalf("corridor: %v", perr)
 		}
+		rooms.Normalize() // omitted caps take the documented defaults
 		if *sessionID != "" {
 			log.Printf("corridor: resuming session %s; the stored rooms are authoritative — the rooms file is ignored", *sessionID)
 		} else if verr := types.ValidateRoomsConfig(rooms, personaNames(personas)); verr != nil {
