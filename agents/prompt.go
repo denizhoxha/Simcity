@@ -595,6 +595,8 @@ func excerptLine(ev types.Event) (string, bool) {
 		}
 		cut = strings.TrimRight(cut, " ,;:.")
 	}
+	// Message text can carry raw newlines: an excerpt stays ONE line.
+	cut = strings.Join(strings.Fields(cut), " ")
 	return head + ": " + cut + " " + excerptMarker, true
 }
 

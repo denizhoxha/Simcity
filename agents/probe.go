@@ -298,16 +298,31 @@ func scorePrivatePresence(prompt string, evs []types.Event) ProbeBreakdown {
 }
 
 // hasExcerptLine reports whether the prompt carries the marked excerpt
-// line for this event: a line with the excerpt marker that also names the
-// event's stream, sequence and actor.
+// for this event: the excerpt marker within the window right after the
+// event's stream+seq+actor reference. The window (not a single line) is
+// used because message text can contain raw newlines, so the marker may
+// sit on a later physical line than the reference.
 func hasExcerptLine(prompt string, ev types.Event) bool {
 	key := fmt.Sprintf("[%s#%d] %s", ev.StreamID, ev.StreamSeq, ev.Actor)
-	for _, line := range strings.Split(prompt, "\n") {
-		if strings.Contains(line, excerptMarker) && strings.Contains(line, key) {
+	// The excerpt is capped at ExcerptChars runes plus the header and the
+	// marker; allow generous room for multi-byte runes.
+	const window = 2048
+	from := 0
+	for {
+		i := strings.Index(prompt[from:], key)
+		if i < 0 {
+			return false
+		}
+		i += from
+		end := i + len(key) + window
+		if end > len(prompt) {
+			end = len(prompt)
+		}
+		if strings.Contains(prompt[i:end], excerptMarker) {
 			return true
 		}
+		from = i + len(key)
 	}
-	return false
 }
 
 // llmProbe asks the model one question per private event. The question
