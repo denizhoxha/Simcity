@@ -183,10 +183,10 @@ struct SessionDetail: View {
             TabView(selection: $tab) {
                 StageView(session: session).tabItem { Text("Stage") }.tag(5)
                 TranscriptView().tabItem { Text("Conversation") }.tag(0)
-                StateView(session: session).tabItem { Text("World state") }.tag(1)
+                StateView(session: session).tabItem { Text("Session & whiteboard") }.tag(1)
                 AgentsView().tabItem { Text("Agents") }.tag(2)
                 DashboardView(session: session).tabItem { Text("Dashboard") }.tag(3)
-                LogView(run: run).tabItem { Text("Engine log") }.tag(4)
+                LogView(run: run, sessionID: session.id).tabItem { Text("Engine log") }.tag(4)
             }
             .padding(8)
         }
@@ -380,12 +380,12 @@ struct StateView: View {
                     }
                 }
             }
-            Section("Shared state") {
+            Section("Whiteboard (shared state)") {
                 if store.stateEntries.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        Label("No agent has written to the shared state in this session.", systemImage: "tray")
-                        Text("The shared state is a small set of named values every agent can see, for example a recorded decision. Agents write to it with the change_state action; many sessions never use it. Sessions with a goal record endorsements here.")
-                            .font(.caption).foregroundStyle(.secondary)
+                        Label("Nothing on the whiteboard yet", systemImage: "tray")
+                        Text("Think of the shared state as a whiteboard in the room. Talking does not change it. An agent has to walk up and write a line on it, such as \"decision = province\", and then everyone can see that line.\n\nIn this session the agents only talked and whispered; nobody wrote anything down. That is normal. It fills up when a session has a goal, because agents then record which outcome they support.")
+                            .font(.callout).foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 4)
                 }
@@ -476,13 +476,24 @@ struct AgentsView: View {
 }
 
 struct LogView: View {
+    @EnvironmentObject var store: Store
     let run: EngineRun?
+    let sessionID: String
     var body: some View {
-        if let run {
+        if let run, run.running || store.savedLog(for: sessionID) == nil {
             LogBody(run: run)
+        } else if let text = store.savedLog(for: sessionID) {
+            ScrollView {
+                Text(text).font(.caption.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(6)
+            }
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
         } else {
-            ContentUnavailableView("No log", systemImage: "terminal",
-                                   description: Text("Only sessions started or resumed from this app have a log here."))
+            ContentUnavailableView {
+                Label("No engine log for this session", systemImage: "terminal")
+            } description: {
+                Text("The log is what the engine itself printed while running: how it started, its limits, and why it stopped. It is kept for sessions started from this app. This session was started somewhere else, or before the app kept logs.\n\nWhat the agents said and did is on the Stage, Conversation and Dashboard tabs.")
+            }
         }
     }
 }
