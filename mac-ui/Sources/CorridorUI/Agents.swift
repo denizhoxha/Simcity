@@ -74,7 +74,7 @@ struct AgentsView: View {
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 420), spacing: 12)], spacing: 12) {
                     ForEach(all) { p in
-                        AgentCard(profile: p, among: session.agents, share: Double(p.said) / Double(totalSaid), selected: selected == p.name) {
+                        AgentCard(profile: p, among: session.agents, share: Double(p.said) / Double(totalSaid), selected: selected == p.name, rooms: session.rooms(of: p.name)) {
                             withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) { selected = selected == p.name ? nil : p.name }
                         }
                     }
@@ -124,6 +124,7 @@ struct AgentCard: View {
     let among: [String]
     let share: Double
     let selected: Bool
+    var rooms: [String] = []
     let action: () -> Void
     @State private var hover = false
 
@@ -142,6 +143,11 @@ struct AgentCard: View {
                         }
                         HStack(spacing: 6) {
                             StatePill(state: profile.state)
+                            ForEach(rooms, id: \.self) { r in
+                                Label(r, systemImage: "door.left.hand.open").font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(.white.opacity(0.10), in: Capsule())
+                            }
                             if let e = profile.endorsed {
                                 Label(e, systemImage: "checkmark.circle.fill")
                                     .font(.caption2.weight(.semibold)).foregroundStyle(.green)

@@ -12,10 +12,26 @@ struct Ev: Identifiable {
     let payload: [String: Any]
 
     var text: String { payload["text"] as? String ?? "" }
+    /// The room a public event belongs to: the shared lobby, or a named room.
+    var room: String {
+        if stream == "public" { return "lobby" }
+        if stream.hasPrefix("room:") { return String(stream.dropFirst(5)) }
+        return ""
+    }
     var to: String { payload["to"] as? String ?? "" }
 }
 
+struct RoomInfo: Hashable, Identifiable {
+    let id: String
+    let members: [String]
+}
+
 struct SessionInfo: Identifiable, Hashable {
+    var rooms: [RoomInfo] = []
+    /// Rooms that have members; empty when the session has one shared room.
+    var activeRooms: [RoomInfo] { rooms.filter { !$0.members.isEmpty } }
+    func rooms(of agent: String) -> [String] { activeRooms.filter { $0.members.contains(agent) }.map(\.id) }
+
     let id: String
     let path: String
     let topic: String
@@ -119,6 +135,25 @@ final class Store: ObservableObject {
     var personasDir: String { personasDirOverride.isEmpty ? EngineManager.supportDir + "/casts/personas-at-crisis" : personasDirOverride }
     var engineExists: Bool { FileManager.default.isExecutableFile(atPath: binaryPath) }
 
+    private var roomsSupport: [String: Bool] = [:]
+    /// Whether the engine in use understands rooms (older releases do not).
+    var engineSupportsRooms: Bool {
+        let path = binaryPath
+        if let known = roomsSupport[path] { return known }
+        guard FileManager.default.isExecutableFile(atPath: path) else { return false }
+        let p = Process(); let pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: path); p.arguments = ["-h"]
+        p.standardOutput = pipe; p.standardError = pipe
+        var ok = false
+        if (try? p.run()) != nil {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            ok = (String(data: data, encoding: .utf8) ?? "").contains("rooms-file")
+        }
+        roomsSupport[path] = ok
+        return ok
+    }
+
     var selected: SessionInfo? { sessions.first { $0.id == selectedID } }
 
     /// False until the first read of the data folder has returned. macOS may
@@ -165,7 +200,14 @@ final class Store: ObservableObject {
                 else { goalSummary = "\(key) is set" }
                 if needed > 1 { goalSummary += ", \(needed) endorsements" }
             }
+            var rooms: [RoomInfo] = []
+            if let rc = cfg["rooms"] as? [String: Any], let list = rc["rooms"] as? [[String: Any]] {
+                rooms = list.compactMap { r in
+                    (r["id"] as? String).map { RoomInfo(id: $0, members: r["members"] as? [String] ?? []) }
+                }
+            }
             out.append(SessionInfo(
+                rooms: rooms,
                 id: cfg["session_id"] as? String ?? name,
                 path: path,
                 topic: cfg["topic"] as? String ?? "",
@@ -215,7 +257,12 @@ final class Store: ObservableObject {
             return
         }
         let fm = FileManager.default
-        let pub = loadEvents(dir: s.path + "/events/public")
+        // The lobby's stream plus one stream per room, as one conversation.
+        var pub = loadEvents(dir: s.path + "/events/public")
+        for room in (try? fm.contentsOfDirectory(atPath: s.path + "/events/rooms")) ?? [] {
+            pub += loadEvents(dir: s.path + "/events/rooms/" + room)
+        }
+        pub.sort { $0.createdAt < $1.createdAt }
         if pub.count != publicEvents.count { publicEvents = pub }
 
         var priv: [Ev] = []
@@ -414,7 +461,59 @@ final class Store: ObservableObject {
     }
 }
 
+struct RoomDraft: Identifiable, Hashable {
+    var id = UUID()
+    var name: String
+    var members: Set<String> = []
+}
+
 struct NewSessionForm {
+    var useRooms = false
+    var rooms: [RoomDraft] = []
+    var privateAcrossRooms = false
+
+    /// Splits the chosen agents into rooms of about `size`, with one agent
+    /// of each room also sitting in the next so the rooms stay connected.
+    mutating func autoSplit(agents: [String], size: Int) {
+        let size = max(2, size)
+        var out: [RoomDraft] = []
+        var i = 0
+        while i < agents.count {
+            let chunk = Array(agents[i..<min(i + size, agents.count)])
+            out.append(RoomDraft(name: "room-\(out.count + 1)", members: Set(chunk)))
+            i += size
+        }
+        if out.count > 1, let last = out.last, last.members.count < 2 {
+            out[out.count - 2].members.formUnion(last.members); out.removeLast()
+        }
+        for k in 0..<max(0, out.count - 1) {
+            if let bridge = out[k].members.sorted().last { out[k + 1].members.insert(bridge) }
+        }
+        rooms = out
+    }
+
+    /// nil when the rooms are usable; otherwise what is wrong.
+    func roomsProblem(agents: [String]) -> String? {
+        guard useRooms else { return nil }
+        let chosen = agents.filter { selectedAgents.contains($0) }
+        if rooms.isEmpty { return "Add at least one room." }
+        var seen: Set<String> = []
+        for r in rooms {
+            let n = r.name
+            if n.isEmpty || n.range(of: "^[a-z0-9_-]{1,32}$", options: .regularExpression) == nil {
+                return "Room names use lower-case letters, digits, - and _ only."
+            }
+            if !seen.insert(n).inserted { return "Two rooms are both called \(n)." }
+            if r.members.intersection(chosen).count > 12 { return "\(n) has more than 12 members." }
+        }
+        for a in chosen {
+            let count = rooms.filter { $0.members.contains(a) }.count
+            if count == 0 { return "\(a) is not in any room." }
+            if count > 3 { return "\(a) is in more than 3 rooms." }
+        }
+        return nil
+    }
+
     var topic: String = ""
     var castPath: String = ""
     var selectedAgents: Set<String> = []
@@ -459,6 +558,17 @@ struct NewSessionForm {
         if maxCostUSD > 0 { a += ["-max-cost", String(maxCostUSD)] }
         if consolidateAbove > 0 { a += ["-consolidate-above", String(consolidateAbove)] }
         if maxCalls > 0 { a += ["-max-llm-calls", String(maxCalls)] }
+        if useRooms, !rooms.isEmpty {
+            let chosen = allAgents.filter { selectedAgents.contains($0) }
+            var list: [[String: Any]] = rooms.map { ["id": $0.name, "members": chosen.filter($0.members.contains)] }
+            if !rooms.contains(where: { $0.name == "lobby" }) { list.insert(["id": "lobby", "members": [String]()], at: 0) }
+            let file: [String: Any] = ["rooms": list, "private_across_rooms": privateAcrossRooms]
+            let path = NSTemporaryDirectory() + "corridor-rooms-\(UUID().uuidString).json"
+            if let data = try? JSONSerialization.data(withJSONObject: file) {
+                FileManager.default.createFile(atPath: path, contents: data)
+                a += ["-rooms-file", path]
+            }
+        }
         if maxWallClockMin > 0 { a += ["-max-wall-clock", String(maxWallClockMin * 60)] }
         if useGoal, !goalKey.isEmpty {
             let values = goalValues.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }

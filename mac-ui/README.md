@@ -32,6 +32,12 @@ completions endpoint for the agents (a local model server works).
   a whisper sends a note across the table; endorsements fill the goal ring;
   reaching the goal puts a trophy on the table. Any session can be replayed
   at 1×, 2× or 4×.
+- **Rooms.** A session can be split into rooms in the New session form:
+  name the rooms, pick their members, or split the agents evenly with one
+  agent bridging each pair of neighbours. The stage then shows one table
+  per room, with a dotted link for an agent who sits at two; the
+  conversation can be filtered by room. Rooms need an engine that supports
+  them; with an older engine the form says so.
 - **Dashboard.** Headline numbers as tiles that open their details when
   clicked, activity over time, who did what, the mix of actions, who
   whispered to whom, speed and memory. Clicking an agent focuses every
@@ -45,6 +51,8 @@ completions endpoint for the agents (a local model server works).
 ![Reactions during a whisper](docs/reactions.jpg)
 
 ![The dashboard](docs/dashboard.jpg)
+
+![Two rooms sharing one agent](docs/rooms.jpg)
 
 ## Where things are kept
 
@@ -72,4 +80,4 @@ requested; agent names are not sent.
 
 ## Not there yet
 
-Rooms, sending interventions, editing an existing cast.
+Sending interventions, editing an existing cast.
