@@ -15,11 +15,11 @@ import (
 	"corridor/world"
 )
 
-// M0 (design v2): the prompt gains "## Your private exchanges" listing
+// The prompt gains "## Your private exchanges" listing
 // the private messages the agent received AND sent, in sequence order.
 // The sender sees its own sent text on a later cycle; the recipient still
 // sees a received whisper two or more cycles later; a third agent's
-// prompt contains neither (T8 extended to the sender-copy stream and the
+// prompt contains neither (extended to the sender-copy stream and the
 // new section).
 func TestPrivateExchangesPromptSection(t *testing.T) {
 	dir := t.TempDir()
@@ -40,7 +40,7 @@ func TestPrivateExchangesPromptSection(t *testing.T) {
 	// responses so extra coalesced wakes never exhaust the script.
 	bo := llm.NewScripted(llm.Config{},
 		// Order matters: the private exchanges section keeps the secret in
-		// Bo's prompt forever (design v2 M0), so the ack marker — which
+		// Bo's prompt forever, so the ack marker — which
 		// only appears AFTER the first sight of the secret — is matched
 		// before the secret itself.
 		llm.ScriptedResponse{MatchOn: "(no private messages yet)", Content: waitAction(0)},
@@ -110,11 +110,11 @@ func TestPrivateExchangesPromptSection(t *testing.T) {
 		t.Fatalf("Bo saw the received whisper in %d prompts, want >= 2 (first + later cycles); calls=%d", boSightings, len(bo.Calls()))
 	}
 
-	// T8 extended: Cy's prompts contain neither secret — neither what Bo
+	// Privacy: Cy's prompts contain neither secret — neither what Bo
 	// received nor anything addressed to Bo.
 	for _, call := range cy.Calls() {
 		if strings.Contains(call.System+call.User, secret) {
-			t.Fatal("private text leaked into Cy's prompt (T8 violation)")
+			t.Fatal("private text leaked into Cy's prompt (privacy violation)")
 		}
 		if strings.Contains(call.User, "## Your private exchanges\nYou ") {
 			t.Fatal("Cy's prompt claims private exchanges it never had")

@@ -2,7 +2,7 @@ package agents
 
 import "testing"
 
-// Issue #2 + gap 2: unused section shares are redistributed to the
+// Unused section shares are redistributed to the
 // sections that overflow, in the order private, public, notes; a section
 // never gets more than its demand, and the carryover share joins the
 // release step: what it does not use (feature off, no entries, or demand

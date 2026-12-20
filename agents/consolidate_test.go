@@ -29,7 +29,7 @@ type consolFake struct {
 	summary    string
 	inputChars int
 
-	// Issue #5 (supersession) knobs. numberedSummary answers with a
+	// Supersession knobs. numberedSummary answers with a
 	// per-call distinct summary so superseded notes are identifiable.
 	numberedSummary bool
 	// supFirstCurrent supersedes the newest note listed in the current
@@ -68,7 +68,7 @@ type consolFake struct {
 	gateFrom int // decisions at index >= gateFrom wait on gateOn
 	gateAt   int // gateCh closes on this consolidation number (0 = 1)
 
-	// Carryover distillation (issue #8).
+	// Carryover distillation.
 	// distillCalls counts the carryover-distillation requests answered.
 	// distillJunk answers garbage, forcing the fallback path.
 	// distillSummary overrides the distilled summary (defaults to the
@@ -298,8 +298,7 @@ func memoryEntries(t *testing.T, r *agents.Runner, agent string) []types.MemoryE
 
 // longNote is traffic long enough that the section demand exceeds even
 // the redistributed budget: the in-cycle consolidation trigger (overflow
-// above the threshold) stays deterministic under share redistribution
-// (issue #2).
+// above the threshold) stays deterministic under share redistribution.
 func longNote() string {
 	return strings.Repeat("The corridor phase is recorded for the record. ", 15)
 }
@@ -311,7 +310,7 @@ func privNote(n int) string {
 
 // bigNote is the supersession fixture's public traffic: large enough that
 // the public section overflows even after unused shares are redistributed
-// to it (issue #2), on every wake once the first messages exist.
+// to it, on every wake once the first messages exist.
 func bigNote() string {
 	return strings.Repeat("The corridor phase is recorded for the record. ", 25)
 }
@@ -319,7 +318,7 @@ func bigNote() string {
 // The trigger fires only above the configured threshold, at most one
 // consolidation call per cycle, entries are appended with real provenance
 // readable by the owning agent, and consolidation is reported separately
-// from decision calls (R5.6).
+// from decision calls.
 func TestConsolidationTriggerAndAccounting(t *testing.T) {
 	dir := t.TempDir()
 	const summary = "The corridor decided the phase; the plan is recorded."
@@ -357,7 +356,7 @@ func TestConsolidationTriggerAndAccounting(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, r.SessionID(), "memory", "Ada", "index.jsonl")); err != nil {
 		t.Fatalf("memory index missing: %v", err)
 	}
-	// Resume cursors recorded in the checkpoint (R4.3).
+	// Resume cursors recorded in the checkpoint.
 	cp, err := r.Hub().LoadCheckpoint(ctx, "Ada")
 	if err != nil {
 		t.Fatal(err)
@@ -418,13 +417,13 @@ func TestConsolidatedNotesRenderInPrompt(t *testing.T) {
 	}
 	for _, p := range bo.decisionPrompts() {
 		if strings.Contains(p, summary) || strings.Contains(p, "[inferred]") {
-			t.Fatal("Bo's prompt contains Ada's consolidated note (R2.7 violation)")
+			t.Fatal("Bo's prompt contains Ada's consolidated note (access violation)")
 		}
 	}
 }
 
 // Below the threshold, IN-CYCLE consolidation never fires. The
-// session-end pass is not threshold-gated (issue #3): it runs once per
+// session-end pass is not threshold-gated: it runs once per
 // non-FAILED agent and produces exactly one consolidation call each.
 func TestConsolidationBelowThresholdSilent(t *testing.T) {
 	dir := t.TempDir()
@@ -515,7 +514,7 @@ func TestConsolidationCrashResumeReusesEntry(t *testing.T) {
 	}
 
 	// Resume: a fresh runner over the same data dir. The session ID is
-	// passed explicitly (issue #6): without it, a second boundary between
+	// passed explicitly: without it, a second boundary between
 	// the two runs derives a different time-based session ID and the
 	// resume silently creates a new session.
 	ada2 := &consolFake{decisions: []string{stopAction()}, summary: summary}
@@ -542,7 +541,7 @@ func TestConsolidationCrashResumeReusesEntry(t *testing.T) {
 }
 
 // The session-end pass appends one entry per non-FAILED agent even when
-// no in-cycle trigger fired (issue #3: STOPPED agents get the pass too),
+// no in-cycle trigger fired (STOPPED agents get the pass too),
 // and the session is marked terminal only after it (metrics.json and the
 // memory entry both exist with the COMPLETED session). Bo stops (terminal)
 // so the session can end while Ada is WAITING.
@@ -572,7 +571,7 @@ func TestSessionEndConsolidationPass(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, r.SessionID(), "artifacts", "metrics.json")); err != nil {
 		t.Fatalf("metrics artifact missing: %v", err)
 	}
-	// Bo is STOPPED: it still gets the end pass (issue #3), and the
+	// Bo is STOPPED: it still gets the end pass, and the
 	// counters show both agents ran.
 	if snap := r.MetricsSnapshot(); snap.EndPassRan != 2 {
 		t.Fatalf("end_pass_ran = %d, want 2 (STOPPED agents get the pass)", snap.EndPassRan)
@@ -584,7 +583,7 @@ func TestSessionEndConsolidationPass(t *testing.T) {
 	}
 }
 
-// Issue #5: supersession is reachable. The consolidation request shows the
+// Supersession is reachable. The consolidation request shows the
 // agent's current notes with their IDs; a later consolidation supersedes
 // one, the superseded note is hidden in later prompts, the old entry stays
 // in the index file, and the supersession metric increments.

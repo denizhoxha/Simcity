@@ -54,8 +54,8 @@ func probeFixture(t *testing.T) (dir, sessionID string) {
 
 // The recall probe measures, deterministically and without an LLM,
 // whether the text of private events received/sent before a position is
-// present in the agent's prompt: below 1.0 with the pre-STEP-1 builder
-// baseline, 1.0 with the STEP-1 builder while under budget.
+// present in the agent's prompt: below 1.0 with the pre-memory builder
+// baseline, 1.0 with the current builder while under budget.
 func TestRecallProbeDeterministic(t *testing.T) {
 	dir, sessionID := probeFixture(t)
 	ctx := context.Background()
@@ -72,7 +72,7 @@ func TestRecallProbeDeterministic(t *testing.T) {
 		t.Fatalf("mode = %q", legacy.Mode)
 	}
 	if legacy.Received.Total != 1 || legacy.Received.Recall >= 1.0 {
-		t.Fatalf("legacy received recall = %+v, want total 1 and recall < 1.0 (pre-STEP-1 bug)", legacy.Received)
+		t.Fatalf("legacy received recall = %+v, want total 1 and recall < 1.0 (bug)", legacy.Received)
 	}
 	if legacy.Sent.Total != 1 || legacy.Sent.Recall != 0 {
 		t.Fatalf("legacy sent recall = %+v, want total 1 and recall 0 (sender never saw its text)", legacy.Sent)
@@ -199,7 +199,7 @@ func (failingLLM) Config() llm.Config             { return llm.Config{Model: "fa
 
 // Two messages from the SAME sender get DIFFERENT questions: the question
 // carries the stream+seq reference the prompt line shows, so a repeat
-// sender is unambiguous (issue #4).
+// sender is unambiguous.
 func TestRecallProbeLLMQuestionsIdentifyMessage(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -264,7 +264,7 @@ func (r *recordingLLM) Capabilities() llm.Capabilities { return llm.Capabilities
 func (r *recordingLLM) Config() llm.Config             { return llm.Config{Model: "rec", Temperature: 0.3} }
 
 // The four classes are counted and their agreement with the offline
-// presence check reported (issue #4).
+// presence check reported.
 func TestRecallProbeLLMClasses(t *testing.T) {
 	dir, sessionID := probeFixture(t)
 	ctx := context.Background()
@@ -300,7 +300,7 @@ func TestEstimateTokens(t *testing.T) {
 	}
 }
 
-// On a long fixture under a binding budget, M1 relevance selection keeps
+// On a long fixture under a binding budget, relevance selection keeps
 // the addressed private event that is relevant to the current topic, while
 // recency-only selection drops it: the addressed-subset recall improves
 // from 0.0 to 1.0.
@@ -381,7 +381,7 @@ func itoaStr(n int) string {
 	return string(b)
 }
 
-// Issue #2: under a binding budget the private section renders marked
+// Under a binding budget the private section renders marked
 // excerpts of the candidates that do not fit as full text; the report
 // counts full / excerpt / missing per class (recall stays full-text
 // only), and probing the same session twice is deterministic.
@@ -459,7 +459,7 @@ func TestRecallProbeExcerptFallback(t *testing.T) {
 }
 
 // -probe-total-tokens changes ONLY the total: the session's own shares
-// and weights stay in force (issue #2).
+// and weights stay in force.
 func TestProbeTotalOverrideKeepsSessionShares(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -545,7 +545,7 @@ func TestRecallProbeAddressedByNameFirstOrLast(t *testing.T) {
 	}
 }
 
-// Gap 1: the probe reports WHERE the budget went, from the live cycle's
+// The probe reports WHERE the budget went, from the live cycle's
 // own assembly code path (assembleUserPrompt), not a re-computation:
 // fixed sections, new events and the four selection sections with
 // demand / allocated / used / left over, and the numbers agree with each
@@ -603,15 +603,14 @@ func TestProbeBudgetBreakdown(t *testing.T) {
 		}
 	}
 	// The unspent pool never exceeds the sum of the section leftovers
-	// (gap 2's done-when compares it against the smallest unrendered
-	// excerpt).
+	// (it is compared against the smallest unrendered excerpt).
 	leftovers := bd.Private.LeftOver + bd.Public.LeftOver + bd.Notes.LeftOver + bd.Carryover.LeftOver
 	if bd.UnspentTokens > leftovers || bd.UnspentTokens < 0 {
 		t.Fatalf("unspent = %d, want 0..%d", bd.UnspentTokens, leftovers)
 	}
 }
 
-// Gap 5: agreement is judged against VISIBLE — full text OR an excerpt
+// Agreement is judged against VISIBLE — full text OR an excerpt
 // whose text contains the scored first sentence. A first sentence read
 // correctly from an excerpt counts as agreement (the old full-text-only
 // figure stays under fulltext_agreement).

@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// Issue #4: normalisation and the deterministic classifier.
+// Normalisation and the deterministic classifier.
 func TestNormalizeProbeText(t *testing.T) {
 	got := normalizeProbeText("  The\tÖVP will “not accept” that, in\nPUBLIC. ")
 	if got != "the övp will \"not accept\" that, in public." {

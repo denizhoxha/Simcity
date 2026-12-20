@@ -1,7 +1,7 @@
-// Package storage provides the durable event store (R3.1) and the session
-// lifecycle records (R3.6). The event Store interface is deliberately
+// Package storage provides the durable event store and the session
+// lifecycle records. The event Store interface is deliberately
 // minimal (Put/Get/List-after-cursor) so a future S3 adapter could be
-// added; NONE ships in v1 (R3.1; N13/N17 deferred). Events are immutable
+// added; NONE ships in v1 (deferred). Events are immutable
 // once committed; commits are atomic (write-temp-then-rename).
 package storage
 
@@ -16,7 +16,7 @@ var (
 	// ErrNotFound is returned by Get when no object is committed at the key.
 	ErrNotFound = errors.New("storage: object not found")
 	// ErrAlreadyExists is returned by Put when the target slot is occupied:
-	// events are immutable (R3.2), so re-committing a seq is rejected.
+	// events are immutable, so re-committing a seq is rejected.
 	ErrAlreadyExists = errors.New("storage: object already exists (immutable)")
 )
 
@@ -32,8 +32,8 @@ type StoredObject struct {
 	Data []byte
 }
 
-// Store is the immutable event stream store (R3.1). The single serialized
-// writer per stream is the world module (R3.4, R6.3, R3.11).
+// Store is the immutable event stream store. The single serialized
+// writer per stream is the world module.
 type Store interface {
 	// Put writes obj at (key, seq) atomically (write-temp-then-rename).
 	// It returns ErrAlreadyExists if the slot is occupied.
@@ -44,7 +44,7 @@ type Store interface {
 
 	// ListAfter returns objects with Seq > afterSeq in ASCENDING seq
 	// order, capped at limit (<=0 means all). Application-level ordering
-	// comes from stream_seq, never from listing order (R3.7).
+	// comes from stream_seq, never from listing order.
 	ListAfter(ctx context.Context, key StreamKey, afterSeq int64, limit int) ([]StoredObject, error)
 }
 
@@ -57,7 +57,7 @@ type RecordEntry struct {
 
 // Records stores session lifecycle records under
 // <session>/<category>/<scope>/<name> within the data directory: decision
-// records, checkpoints and artifacts (R3.2, R3.6). Unlike events, these
+// records, checkpoints and artifacts. Unlike events, these
 // records are mutable lifecycle state (a decision record's stage is
 // rewritten as it advances). A Records instance is scoped to one session.
 type Records interface {
@@ -66,8 +66,8 @@ type Records interface {
 	WriteRecord(ctx context.Context, category, scope, name string, data []byte) error
 
 	// AppendRecord appends data to <session>/<category>/<scope>/<name>,
-	// creating it if needed. Used for append-only logs (the memory index,
-	// R4.2); existing bytes are never rewritten.
+	// creating it if needed. Used for append-only logs (the memory
+	// index); existing bytes are never rewritten.
 	AppendRecord(ctx context.Context, category, scope, name string, data []byte) error
 
 	// ReadRecord returns the record, or ErrNotFound.
@@ -91,7 +91,7 @@ type Records interface {
 
 // DataRecords stores DATA-DIR-scoped records under
 // <data-dir>/<category>/<scope>/<name> — outside any one session. Used
-// for cross-session agent memory (design v2 M4 carryover, R5.1).
+// for cross-session agent memory (carryover).
 type DataRecords interface {
 	// AppendDataRecord appends data to <data-dir>/<category>/<scope>/<name>,
 	// creating it if needed; existing bytes are never rewritten.

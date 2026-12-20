@@ -13,7 +13,7 @@ import (
 )
 
 // Projections are mutable, human-readable reconstructions of durable
-// events (R3.2, R3.7): the public transcript, the current-state snapshot,
+// events: the public transcript, the current-state snapshot,
 // and the observer-only private index. They are always reconstructable
 // from durable events and checkpoints; a projection failure never fails a
 // commit.
@@ -35,7 +35,7 @@ func RenderTranscriptLine(ev types.Event) (string, bool) {
 		if err := json.Unmarshal(ev.Payload, &pl); err != nil {
 			return "", false
 		}
-		// R5.2: stub text only; whisper text never appears here.
+		// Stub text only; whisper text never appears here.
 		return fmt.Sprintf("- [%d] %s %s %s", ev.StreamSeq, ts, ev.Actor, pl.Stub), true
 	case types.EventIntervention:
 		var pl types.InterventionPayload
@@ -49,8 +49,8 @@ func RenderTranscriptLine(ev types.Event) (string, bool) {
 }
 
 // BuildTranscript renders the human-readable transcript from durable
-// public-stream events in stream_seq order (R3.7: ordering comes from
-// stream_seq, never from listing order). Used for T15 export
+// public-stream events in stream_seq order (ordering comes from
+// stream_seq, never from listing order). Used for export
 // reconstruction.
 func BuildTranscript(events []types.Event) string {
 	var b strings.Builder
@@ -94,7 +94,7 @@ func (h *Hub) updateProjections(ev types.Event) {
 
 func appendLine(path, line string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return // projections are rebuildable; never fail a commit (R3.2)
+		return // projections are rebuildable; never fail a commit
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
 	if err != nil {
@@ -126,7 +126,7 @@ func (h *Hub) writeStateProjection(statePath string) {
 }
 
 // RebuildProjections reconstructs all projections from durable events
-// (R3.2: projections MUST be reconstructable from durable events). It is
+// (projections MUST be reconstructable from durable events). It is
 // observer-controlled and idempotent.
 func (h *Hub) RebuildProjections(ctx context.Context) error {
 	transcriptPath, statePath, indexPath := h.projectionPaths()
@@ -159,7 +159,7 @@ func (h *Hub) RebuildProjections(ctx context.Context) error {
 		return err
 	}
 
-	// Observer-only private index (R3.8): rebuilt from per-recipient
+	// Observer-only private index: rebuilt from per-recipient
 	// private events; never included in any agent prompt.
 	h.mu.Lock()
 	index := append([]PrivateIndexEntry(nil), h.privateMsgs...)

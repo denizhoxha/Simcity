@@ -2,7 +2,7 @@ package types
 
 import "time"
 
-// MemoryEntry is one bounded-consolidation memory (design v2 M2, R4.2):
+// MemoryEntry is one bounded-consolidation memory:
 // an append-only entry under <session>/memory/<agent>/index.jsonl. Every
 // entry carries provenance linking it to the RAW source events (never to
 // another memory), an origin label ("inferred": model-produced), and the
@@ -10,7 +10,7 @@ import "time"
 // supersede an earlier one by memory_id; nothing is overwritten.
 type MemoryEntry struct {
 	MemoryID      string            `json:"memory_id"`
-	Origin        Origin            `json:"origin"` // always "inferred" for M2
+	Origin        Origin            `json:"origin"` // always "inferred" for consolidated notes
 	Summary       string            `json:"summary"`
 	Provenance    []string          `json:"provenance"`
 	CreatedAt     time.Time         `json:"created_at"`
@@ -19,7 +19,7 @@ type MemoryEntry struct {
 }
 
 // ConsolidationMeta records the model settings and prompt generation that
-// produced an entry (R4.3, R5.3).
+// produced an entry.
 type ConsolidationMeta struct {
 	Model         string  `json:"model"`
 	Temperature   float64 `json:"temperature"`

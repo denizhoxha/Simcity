@@ -57,15 +57,17 @@ func noteAction(to, text string) string {
 }
 
 type testRunnerOpts struct {
-	agents       []string
-	backends     map[string]llm.Backend
-	private      bool
-	maxLLMCalls  int
-	maxFailures  int
-	maxRepair    int
-	fault        func(point string) error
-	sessionID    string
-	retryBackoff time.Duration
+	agents         []string
+	backends       map[string]llm.Backend
+	private        bool
+	maxLLMCalls    int
+	maxFailures    int
+	maxRepair      int
+	fault          func(point string) error
+	sessionID      string
+	retryBackoff   time.Duration
+	goal           *types.GoalInput
+	endPassTimeout time.Duration
 }
 
 func newRunner(t *testing.T, dir string, o testRunnerOpts) *agents.Runner {
@@ -83,6 +85,8 @@ func newRunner(t *testing.T, dir string, o testRunnerOpts) *agents.Runner {
 		RetryBackoff:           o.retryBackoff,
 		SkipLLMCheck:           true,
 		FaultHook:              o.fault,
+		EndPassTimeout:         o.endPassTimeout,
+		Goal:                   o.goal,
 	}
 	if o.retryBackoff == 0 {
 		cfg.RetryBackoff = 5 * time.Millisecond
@@ -111,7 +115,7 @@ func runWithTimeout(t *testing.T, r *agents.Runner, d time.Duration) error {
 
 // decisionCalls counts the Complete invocations that are DECISION calls,
 // excluding consolidation requests (the session-end pass makes extra
-// calls now; issue #3).
+// calls now).
 func decisionCalls(b *llm.Scripted) int {
 	n := 0
 	for _, c := range b.Calls() {
@@ -157,8 +161,8 @@ func readDecisionRecords(t *testing.T, dir, sessionID, agent string) []types.Dec
 	return out
 }
 
-// T9: autonomous conversation — agents initiate and continue with NO world
-// tick and no central scheduler (R1.1, R2.4).
+// Autonomous conversation — agents initiate and continue with NO world
+// tick and no central scheduler.
 func TestT9AutonomousConversation(t *testing.T) {
 	dir := t.TempDir()
 	ada := llm.NewScripted(llm.Config{Model: "test"},
@@ -203,7 +207,7 @@ func TestT9AutonomousConversation(t *testing.T) {
 	if st != types.SessionCompleted || reason != "all agents stopped" {
 		t.Fatalf("session = %s (%q)", st, reason)
 	}
-	// Lifecycle transitions are durable events (R2.8, R2.9).
+	// Lifecycle transitions are durable events.
 	intEv, _ := hub.Observer().AllInterventionEvents(context.Background())
 	lifecycle := 0
 	for _, ev := range intEv {
@@ -216,7 +220,7 @@ func TestT9AutonomousConversation(t *testing.T) {
 	}
 }
 
-// R2.4: consecutive decision cycles without external events.
+// Consecutive decision cycles without external events.
 func TestConsecutiveCyclesWithoutExternalEvents(t *testing.T) {
 	dir := t.TempDir()
 	ada := llm.NewScripted(llm.Config{},
@@ -231,7 +235,7 @@ func TestConsecutiveCyclesWithoutExternalEvents(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	if ada.CallCount() != 3 {
-		t.Fatalf("Ada LLM calls = %d, want 3 consecutive cycles (R2.4)", ada.CallCount())
+		t.Fatalf("Ada LLM calls = %d, want 3 consecutive cycles", ada.CallCount())
 	}
 	public, _ := r.Hub().Observer().AllPublicEvents(context.Background())
 	if len(public) != 0 {
@@ -239,7 +243,7 @@ func TestConsecutiveCyclesWithoutExternalEvents(t *testing.T) {
 	}
 }
 
-// T10a: timed sleep is agent-controlled and wakes on its deadline (R2.4).
+// T10a: timed sleep is agent-controlled and wakes on its deadline.
 func TestT10SuspensionTimerWake(t *testing.T) {
 	dir := t.TempDir()
 	ada := llm.NewScripted(llm.Config{},
@@ -261,8 +265,8 @@ func TestT10SuspensionTimerWake(t *testing.T) {
 	}
 }
 
-// T10b: relevant events wake suspended agents early (R2.4). An intervention
-// (external injection, R4.5) wakes the sleeping agent before its deadline.
+// T10b: relevant events wake suspended agents early. An intervention
+// (external injection) wakes the sleeping agent before its deadline.
 func TestT10SuspensionEarlyWakeByEvent(t *testing.T) {
 	dir := t.TempDir()
 	ada := llm.NewScripted(llm.Config{},
@@ -315,7 +319,7 @@ func TestT10SuspensionEarlyWakeByEvent(t *testing.T) {
 	}
 }
 
-// T11: malformed LLM output is rejected safely (R2.3, R4.4): bounded
+// Malformed LLM output is rejected safely: bounded
 // repair, then the safe path (wait + durable error record). Invalid
 // actions are never partially applied.
 func TestT11MalformedLLMResponse(t *testing.T) {
@@ -368,10 +372,58 @@ func TestT11MalformedLLMResponse(t *testing.T) {
 	public, _ := r.Hub().Observer().AllPublicEvents(context.Background())
 	for _, ev := range public {
 		if ev.EventType == types.EventMessage && ev.Actor == "Ada" {
-			t.Fatal("invalid LLM output was partially applied (T11 violation)")
+			t.Fatal("invalid LLM output was partially applied (atomicity violation)")
 		}
 	}
-	// Graceful shutdown (R6.1): cancelling persists nothing in flight and
+	// Liveness: the fallback self-wakes, so Ada keeps cycling with bounded
+	// consecutive failures; her script runs dry, the LLM-error path takes
+	// over, and after the failure bound she is FAILED. With Bo stopped that
+	// terminates the session instead of stranding it.
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("session did not complete after bounded fallback failures")
+	}
+	if st := r.Hub().AgentStates()["Ada"]; st != types.AgentFailed {
+		t.Fatalf("Ada state = %s, want FAILED after bounded fallback failures", st)
+	}
+	if st, _ := r.Hub().SessionStatus(); st != types.SessionCompleted {
+		t.Fatalf("session status = %s, want completed", st)
+	}
+}
+
+// TestT11bFallbackWaitSelfWakes: a single malformed response must not
+// strand the agent — the fallback wait self-wakes and the next valid
+// answer is used on the following cycle.
+func TestT11bFallbackWaitSelfWakes(t *testing.T) {
+	dir := t.TempDir()
+	ada := llm.NewScripted(llm.Config{},
+		llm.ScriptedResponse{Content: "not even an action"},
+		llm.ScriptedResponse{Content: sayAction("back on my feet after the fallback")},
+	)
+	bo := llm.NewScripted(llm.Config{}, llm.ScriptedResponse{Content: stopAction()})
+	r := newRunner(t, dir, testRunnerOpts{
+		agents:    []string{"Ada", "Bo"},
+		backends:  map[string]llm.Backend{"Ada": ada, "Bo": bo},
+		maxRepair: 1, // 2 attempts total
+	})
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- r.Run(context.Background()) }()
+
+	waitFor(t, 15*time.Second, "recovery message after the fallback", func() bool {
+		public, _ := r.Hub().Observer().AllPublicEvents(context.Background())
+		for _, ev := range public {
+			if ev.EventType == types.EventMessage && ev.Actor == "Ada" {
+				return true
+			}
+		}
+		return false
+	})
+	// Graceful shutdown: cancelling persists nothing in flight and
 	// the session stays resumable.
 	r.RequestShutdown()
 	select {
@@ -382,13 +434,10 @@ func TestT11MalformedLLMResponse(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("shutdown did not complete")
 	}
-	if st, _ := r.Hub().SessionStatus(); st == types.SessionCompleted {
-		t.Fatal("session should not complete while Ada is still active")
-	}
 }
 
-// T12: LLM outage — bounded retries, then a terminal FAILED agent; the rest
-// of the session continues (recoverable execution, R2.9, R6.1).
+// LLM outage — bounded retries, then a terminal FAILED agent; the rest
+// of the session continues (recoverable execution).
 func TestT12LLMOutageBoundedRetry(t *testing.T) {
 	dir := t.TempDir()
 	outage := llm.WrapRetryable(errors.New("connection refused"))
@@ -440,8 +489,8 @@ func TestT12LLMOutageBoundedRetry(t *testing.T) {
 	}
 }
 
-// T13: session reconstruction — a crash mid-lifecycle is recovered from
-// durable progress; the applied action is not repeated (R3.6, R6.1).
+// Session reconstruction — a crash mid-lifecycle is recovered from
+// durable progress; the applied action is not repeated.
 func TestT13CrashAndSessionReconstruction(t *testing.T) {
 	dir := t.TempDir()
 	ada1 := llm.NewScripted(llm.Config{},
@@ -489,7 +538,7 @@ func TestT13CrashAndSessionReconstruction(t *testing.T) {
 	}
 	// The crashed decision was NOT re-decided: recovery resumed from the
 	// persisted lifecycle, so only the two post-recovery DECISION cycles
-	// ran (the session-end pass may add consolidation calls; issue #3).
+	// ran (the session-end pass may add consolidation calls).
 	if n := decisionCalls(ada2); n != 2 {
 		t.Fatalf("post-recovery decision calls = %d, want 2 (recovery must not redo applied work)", n)
 	}
@@ -506,7 +555,7 @@ func TestT13CrashAndSessionReconstruction(t *testing.T) {
 	}
 }
 
-// Graceful shutdown (R6.1) + reconstruction: an interrupted run stays
+// Graceful shutdown + reconstruction: an interrupted run stays
 // resumable from durable progress.
 func TestGracefulShutdownAndResume(t *testing.T) {
 	dir := t.TempDir()
@@ -537,7 +586,7 @@ func TestGracefulShutdownAndResume(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("graceful shutdown hung")
 	}
-	// The session stays RUNNING and resumable (R6.1).
+	// The session stays RUNNING and resumable.
 	if st, _ := r1.Hub().SessionStatus(); st != types.SessionRunning {
 		t.Fatalf("session state = %s, want RUNNING after graceful shutdown", st)
 	}
@@ -574,8 +623,7 @@ func TestGracefulShutdownAndResume(t *testing.T) {
 	}
 }
 
-// T14: budget exhaustion — the safety cap is enforced, not advisory (R5.6,
-// R6.2).
+// Budget exhaustion — the safety cap is enforced, not advisory.
 func TestT14BudgetExhaustion(t *testing.T) {
 	dir := t.TempDir()
 	ada := llm.NewScripted(llm.Config{},
@@ -626,7 +674,7 @@ func TestT14BudgetExhaustion(t *testing.T) {
 	}
 }
 
-// T8: private-message isolation at the agent level (M3): only the recipient
+// Private-message isolation at the agent level: only the recipient
 // ever sees whisper content; prompts never leak it; the public log carries
 // the stub only; the observer index and whisper graph are observer-only.
 func TestT8PrivateMessageIsolation(t *testing.T) {
@@ -638,7 +686,7 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 	)
 	bo := llm.NewScripted(llm.Config{},
 		// Order matters: the private exchanges section keeps the note text
-		// in Bo's prompt forever (design v2 M0), so the ack marker — which
+		// in Bo's prompt forever, so the ack marker — which
 		// only ever appears AFTER the first cycle — is matched first.
 		llm.ScriptedResponse{MatchOn: "ack privately received", Content: stopAction()},
 		llm.ScriptedResponse{MatchOn: whisper, Content: sayAction("ack privately received")},
@@ -674,7 +722,7 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 		t.Fatalf("private text = %q", pl.Text)
 	}
 
-	// The public stream carries the stub only — no whisper text (R5.2).
+	// The public stream carries the stub only — no whisper text.
 	public, _ := obs.AllPublicEvents(ctx)
 	stubs, messages := 0, 0
 	for _, ev := range public {
@@ -682,7 +730,7 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 		case types.EventPrivateNoteStub:
 			stubs++
 			if strings.Contains(string(ev.Payload), whisper) {
-				t.Fatal("whisper text leaked into a public stub (T8 violation)")
+				t.Fatal("whisper text leaked into a public stub (privacy violation)")
 			}
 		case types.EventMessage:
 			messages++
@@ -695,7 +743,7 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 		t.Fatalf("public messages = %d, want 1", messages)
 	}
 
-	// Prompt-context privacy (T8, extended for design v2 M0): the private
+	// Prompt-context privacy: the private
 	// text appears only in the SENDER's prompt (its own sent copy) and the
 	// RECIPIENT's prompt; a third agent never sees it, and the observer
 	// index never enters any prompt.
@@ -712,11 +760,11 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 				// Recipient: whisper content is authorized for Bo.
 				_ = leak
 			case "Ada":
-				// Sender: her OWN sent copy is authorized (design v2 M0).
+				// Sender: her OWN sent copy is authorized.
 				_ = leak
 			default:
 				if leak {
-					t.Fatalf("private content leaked into %s's prompt (T8 violation)", name)
+					t.Fatalf("private content leaked into %s's prompt (privacy violation)", name)
 				}
 			}
 		}
@@ -754,7 +802,7 @@ func TestT8PrivateMessageIsolation(t *testing.T) {
 		t.Fatal("whisper text leaked into the public transcript")
 	}
 
-	// Whisper network graph export (R5.4, M3).
+	// Whisper network graph export.
 	g, err := obs.ExportWhisperGraph(ctx)
 	if err != nil {
 		t.Fatal(err)

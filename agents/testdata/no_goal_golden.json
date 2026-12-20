@@ -1,0 +1,65 @@
+{
+  "calls": {
+    "Ada": [
+      {
+        "system": "You are Ada, an agent in the Corridor simulation.\n\nYou are one of several independent agents sharing a durable event world.\nThere is no world tick and no scheduler: you act when woken by events.\n\n## Your dossier\n## profile\n# Ada\nA test agent in the simulation.\n\n## interests\ndeciding things.\n\n## views\nevidence over opinion.\n\n## Decision rules\nRespond with EXACTLY one JSON object and nothing else, matching this versioned schema (schema_version=1):\n{\"schema_version\":1,\"action\":\"say\",\"text\":\"...\"}\n{\"schema_version\":1,\"action\":\"change_state\",\"key\":\"some_key\",\"value\":\u003cjson\u003e}\n{\"schema_version\":1,\"action\":\"wait\",\"sleep_ms\":0}\n{\"schema_version\":1,\"action\":\"stop\"}\n\n- say: post a message to the public conversation.\n- change_state: update the shared world state (visible to all agents).\n- wait: suspend yourself. sleep_ms is optional (0 = you may be cycled again immediately; a positive value sleeps that many milliseconds). Relevant events wake you early.\n- stop: end your participation in this session.\n\nYou may initiate the conversation without being addressed. You may also run consecutive cycles.\nKeep your messages short so they fit everyone's context: aim for public messages under about 120 words and private messages under about 80.\nYou know your own dossier and the observable world. You do NOT know other agents' private notes or dossiers; never invent or reveal them.\n\nPrompt items carry an origin label. [witnessed]: a raw event you were authorized to see — it records that something was said, NOT that it is true. [ratified]: the room's recorded state; only change_state alters it. [inferred]: your own model-produced notes — they may be wrong.\n",
+        "user": "## Topic\nTest topic: rebuild the billing service or patch it and buy time?\n\n## World state (observable)\n(empty)\n\n## Public conversation (recent)\n(nothing yet — the session may be opening; you may initiate)\n\n## Your private exchanges\n(no private messages yet)\n\n## Your own notes (may be wrong)\n(no notes yet)\n\n## New events since your last cycle\n(none)\n"
+      },
+      {
+        "system": "You are Ada, an agent in the Corridor simulation.\n\nYou are one of several independent agents sharing a durable event world.\nThere is no world tick and no scheduler: you act when woken by events.\n\n## Your dossier\n## profile\n# Ada\nA test agent in the simulation.\n\n## interests\ndeciding things.\n\n## views\nevidence over opinion.\n\n## Decision rules\nRespond with EXACTLY one JSON object and nothing else, matching this versioned schema (schema_version=1):\n{\"schema_version\":1,\"action\":\"say\",\"text\":\"...\"}\n{\"schema_version\":1,\"action\":\"change_state\",\"key\":\"some_key\",\"value\":\u003cjson\u003e}\n{\"schema_version\":1,\"action\":\"wait\",\"sleep_ms\":0}\n{\"schema_version\":1,\"action\":\"stop\"}\n\n- say: post a message to the public conversation.\n- change_state: update the shared world state (visible to all agents).\n- wait: suspend yourself. sleep_ms is optional (0 = you may be cycled again immediately; a positive value sleeps that many milliseconds). Relevant events wake you early.\n- stop: end your participation in this session.\n\nYou may initiate the conversation without being addressed. You may also run consecutive cycles.\nKeep your messages short so they fit everyone's context: aim for public messages under about 120 words and private messages under about 80.\nYou know your own dossier and the observable world. You do NOT know other agents' private notes or dossiers; never invent or reveal them.\n\nPrompt items carry an origin label. [witnessed]: a raw event you were authorized to see — it records that something was said, NOT that it is true. [ratified]: the room's recorded state; only change_state alters it. [inferred]: your own model-produced notes — they may be wrong.\n",
+        "user": "## Topic\nTest topic: rebuild the billing service or patch it and buy time?\n\n## World state (observable)\n(empty)\n\n## Public conversation (recent)\n- [witnessed] [1] \u003cts\u003e Ada: Golden message one.\n\n## Your private exchanges\n(no private messages yet)\n\n## Your own notes (may be wrong)\n(no notes yet)\n\n## New events since your last cycle\n(none)\n"
+      },
+      {
+        "system": "You are Ada, an agent in the Corridor simulation.\n\nYou are one of several independent agents sharing a durable event world.\nThere is no world tick and no scheduler: you act when woken by events.\n\n## Your dossier\n## profile\n# Ada\nA test agent in the simulation.\n\n## interests\ndeciding things.\n\n## views\nevidence over opinion.\n\n## Decision rules\nRespond with EXACTLY one JSON object and nothing else, matching this versioned schema (schema_version=1):\n{\"schema_version\":1,\"action\":\"say\",\"text\":\"...\"}\n{\"schema_version\":1,\"action\":\"change_state\",\"key\":\"some_key\",\"value\":\u003cjson\u003e}\n{\"schema_version\":1,\"action\":\"wait\",\"sleep_ms\":0}\n{\"schema_version\":1,\"action\":\"stop\"}\n\n- say: post a message to the public conversation.\n- change_state: update the shared world state (visible to all agents).\n- wait: suspend yourself. sleep_ms is optional (0 = you may be cycled again immediately; a positive value sleeps that many milliseconds). Relevant events wake you early.\n- stop: end your participation in this session.\n\nYou may initiate the conversation without being addressed. You may also run consecutive cycles.\nKeep your messages short so they fit everyone's context: aim for public messages under about 120 words and private messages under about 80.\nYou know your own dossier and the observable world. You do NOT know other agents' private notes or dossiers; never invent or reveal them.\n\nPrompt items carry an origin label. [witnessed]: a raw event you were authorized to see — it records that something was said, NOT that it is true. [ratified]: the room's recorded state; only change_state alters it. [inferred]: your own model-produced notes — they may be wrong.\n",
+        "user": "## Topic\nTest topic: rebuild the billing service or patch it and buy time?\n\n## World state (observable)\n(empty)\n\n## Public conversation (recent)\n- [witnessed] [1] \u003cts\u003e Ada: Golden message one.\n\n## Your private exchanges\n(no private messages yet)\n\n## Your own notes (may be wrong)\n(no notes yet)\n\n## New events since your last cycle\n(none)\n"
+      },
+      {
+        "system": "You are Ada, an agent in the Corridor simulation.\n\nYou are one of several independent agents sharing a durable event world.\nThere is no world tick and no scheduler: you act when woken by events.\n\n## Your dossier\n## profile\n# Ada\nA test agent in the simulation.\n\n## interests\ndeciding things.\n\n## views\nevidence over opinion.\n\n## Decision rules\nRespond with EXACTLY one JSON object and nothing else, matching this versioned schema (schema_version=1):\n{\"schema_version\":1,\"action\":\"say\",\"text\":\"...\"}\n{\"schema_version\":1,\"action\":\"change_state\",\"key\":\"some_key\",\"value\":\u003cjson\u003e}\n{\"schema_version\":1,\"action\":\"wait\",\"sleep_ms\":0}\n{\"schema_version\":1,\"action\":\"stop\"}\n\n- say: post a message to the public conversation.\n- change_state: update the shared world state (visible to all agents).\n- wait: suspend yourself. sleep_ms is optional (0 = you may be cycled again immediately; a positive value sleeps that many milliseconds). Relevant events wake you early.\n- stop: end your participation in this session.\n\nYou may initiate the conversation without being addressed. You may also run consecutive cycles.\nKeep your messages short so they fit everyone's context: aim for public messages under about 120 words and private messages under about 80.\nYou know your own dossier and the observable world. You do NOT know other agents' private notes or dossiers; never invent or reveal them.\n\nPrompt items carry an origin label. [witnessed]: a raw event you were authorized to see — it records that something was said, NOT that it is true. [ratified]: the room's recorded state; only change_state alters it. [inferred]: your own model-produced notes — they may be wrong.\n",
+        "user": "## Topic\nTest topic: rebuild the billing service or patch it and buy time?\n\n## World state (observable)\n(empty)\n\n## Public conversation (recent)\n- [witnessed] [1] \u003cts\u003e Ada: Golden message one.\n- [witnessed] [2] \u003cts\u003e Ada: Golden message two.\n\n## Your private exchanges\n(no private messages yet)\n\n## Your own notes (may be wrong)\n(no notes yet)\n\n## New events since your last cycle\n(none)\n"
+      },
+      {
+        "system": "You are Ada, an agent in the Corridor simulation.\n\nYou are one of several independent agents sharing a durable event world.\nThere is no world tick and no scheduler: you act when woken by events.\n\n## Your dossier\n## profile\n# Ada\nA test agent in the simulation.\n\n## interests\ndeciding things.\n\n## views\nevidence over opinion.\n\n## Decision rules\nRespond with EXACTLY one JSON object and nothing else, matching this versioned schema (schema_version=1):\n{\"schema_version\":1,\"action\":\"say\",\"text\":\"...\"}\n{\"schema_version\":1,\"action\":\"change_state\",\"key\":\"some_key\",\"value\":\u003cjson\u003e}\n{\"schema_version\":1,\"action\":\"wait\",\"sleep_ms\":0}\n{\"schema_version\":1,\"action\":\"stop\"}\n\n- say: post a message to the public conversation.\n- change_state: update the shared world state (visible to all agents).\n- wait: suspend yourself. sleep_ms is optional (0 = you may be cycled again immediately; a positive value sleeps that many milliseconds). Relevant events wake you early.\n- stop: end your participation in this session.\n\nYou may initiate the conversation without being addressed. You may also run consecutive cycles.\nKeep your messages short so they fit everyone's context: aim for public messages under about 120 words and private messages under about 80.\nYou know your own dossier and the observable world. You do NOT know other agents' private notes or dossiers; never invent or reveal them.\n\nPrompt items carry an origin label. [witnessed]: a raw event you were authorized to see — it records that something was said, NOT that it is true. [ratified]: the room's recorded state; only change_state alters it. [inferred]: your own model-produced notes — they may be wrong.\n",
+        "user": "## Topic\nTest topic: rebuild the billing service or patch it and buy time?\n\n## World state (observable)\n(empty)\n\n## Public conversation (recent)\n- [witnessed] [1] \u003cts\u003e Ada: Golden message one.\n- [witnessed] [2] \u003cts\u003e Ada: Golden message two.\n\n## Your private exchanges\n(no private messages yet)\n\n## Your own notes (may be wrong)\n(no notes yet)\n\n## New events since your last cycle\n(none)\n"
+      }
+    ]
+  },
+  "events": [
+    {
+      "stream_seq": 1,
+      "actor": "Ada",
+      "event_type": "message",
+      "text": "Golden message one."
+    },
+    {
+      "stream_seq": 2,
+      "actor": "Ada",
+      "event_type": "message",
+      "text": "Golden message two."
+    },
+    {
+      "stream_seq": 1,
+      "actor": "Ada",
+      "event_type": "lifecycle",
+      "reason": "agent decided to stop",
+      "scope": "agent",
+      "from": "ACTIVE",
+      "to_state": "STOPPED"
+    },
+    {
+      "stream_seq": 2,
+      "actor": "system",
+      "event_type": "lifecycle",
+      "reason": "all agents stopped",
+      "scope": "session",
+      "from": "RUNNING",
+      "to_state": "COMPLETED"
+    }
+  ],
+  "agent_states": {
+    "Ada": "STOPPED"
+  },
+  "session_end": {
+    "session_state": "COMPLETED",
+    "end_reason": "all agents stopped"
+  }
+}

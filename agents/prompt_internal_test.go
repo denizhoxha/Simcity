@@ -24,13 +24,13 @@ func msgEvent(id string, seq int64, actor, text string) types.Event {
 	}
 }
 
-// Gap 3: the empty-session placeholder is written ONCE (it used to be
+// The empty-session placeholder is written ONCE (it used to be
 // written twice when no public message rendered).
 func TestNothingYetWrittenOnce(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	hub, _, err := world.BootstrapSession(ctx, world.BootstrapOptions{
-		DataDir: dir, Topic: "gap 3 fixture", Agents: []string{"Ada", "Bo"},
+		DataDir: dir, Topic: "cover fixture", Agents: []string{"Ada", "Bo"},
 	}, queue.New())
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +49,7 @@ func TestNothingYetWrittenOnce(t *testing.T) {
 	}
 }
 
-// Gap 3: coverage before depth. A must-cover candidate that does not fit
+// Coverage before depth. A must-cover candidate that does not fit
 // as full text still gets an excerpt line; a candidate upgraded to full
 // text is rendered once and loses its excerpt; must-cover excerpts that
 // alone exceed the budget are taken by score and the rest stay missing.
@@ -122,7 +122,7 @@ func TestPlanSelectionCoverageBeforeDepth(t *testing.T) {
 	}
 }
 
-// Gap 3: the must-cover rule in assembly — under a binding budget every
+// The must-cover rule in assembly — under a binding budget every
 // private message renders as full text or a marked excerpt (the probe's
 // "visible" definition), so nothing silently vanishes.
 func TestPrivateCoverageUnderBindingBudget(t *testing.T) {

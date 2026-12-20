@@ -10,14 +10,14 @@ import (
 	"corridor/world"
 )
 
-// Deterministic retrieval (design v2 M1): when a section's candidates
+// Deterministic retrieval: when a section's candidates
 // exceed its token budget, selection — not blind recency truncation —
 // decides what is shown. score = w_recency·recency + w_relevance·
 // relevance + w_salience·salience, with weights from the session config.
-// Everything here is stdlib and in-process (owner decision 4): no model
+// Everything here is stdlib and in-process: no model
 // call, so the selection is identical for a given event log and testable
 // with fixed fixtures. Candidates are ALWAYS built from events the agent
-// is authorized to read (R2.7): the caller passes only its own streams.
+// is authorized to read: the caller passes only its own streams.
 
 // retrievalCandidate is one event plus its rendered prompt line; the
 // token estimate is taken from the line, because that is what enters the
@@ -177,7 +177,7 @@ func eventTerms(ev types.Event) map[string]struct{} {
 
 // TriggerTermSet builds the relevance query from the cycle's trigger
 // events plus the agent names and the observable state keys: the terms
-// the current moment is "about" (design v2 M1).
+// the current moment is "about".
 func TriggerTermSet(agent string, agents []string, stateKeys []string, triggers []types.Event) map[string]struct{} {
 	terms := map[string]struct{}{}
 	for _, a := range agents {
@@ -204,7 +204,7 @@ func triggerTermSet(agent string, triggers []types.Event) map[string]struct{} {
 	return TriggerTermSet(agent, []string{agent}, nil, triggers)
 }
 
-// salience is rule-based, never model-rated (design v2 M1): addressed to
+// salience is rule-based, never model-rated: addressed to
 // this agent by name, private, a state change, an intervention, or a
 // conflict/supersession. Normalized to [0,1].
 func salienceScore(agent string, ev types.Event) float64 {
@@ -214,7 +214,7 @@ func salienceScore(agent string, ev types.Event) float64 {
 	}
 	switch ev.EventType {
 	case types.EventMessage:
-		// Shared name matching (issue #7): the full name OR any name token
+		// Shared name matching: the full name OR any name token
 		// standing as a word, with apostrophes and other punctuation as
 		// boundaries. The full name rarely appears in live dialogue, so the
 		// old strings.Contains(fullName) rule never awarded this point.
@@ -240,7 +240,7 @@ func salienceScore(agent string, ev types.Event) float64 {
 }
 
 // recencyScore decays by SEQUENCE distance within the candidate stream —
-// never wall-clock, so the score is replay-stable (design v2 M1).
+// never wall-clock, so the score is replay-stable.
 func recencyScore(seq, maxSeq int64, tau int) float64 {
 	if tau <= 0 {
 		tau = 20
@@ -280,7 +280,7 @@ func selectWithinBudget(agent string, pb types.PromptBudgetConfig, cands []retri
 }
 
 // selectDetailed is selectWithinBudget plus the pieces the excerpt
-// fallback needs (issue #2): the candidates in SELECTION (score) order
+// fallback needs: the candidates in SELECTION (score) order
 // and the tokens the full-text selection consumed. Selection itself is
 // unchanged: skip-don't-truncate over score-ordered candidates, ties
 // broken by stream then sequence (deterministic).
@@ -362,7 +362,7 @@ func rankCandidates(agent string, pb types.PromptBudgetConfig, cands []retrieval
 	return ranking
 }
 
-// coveragePlan is what one selection section renders (gap 3):
+// coveragePlan is what one selection section renders:
 // coverage FIRST — every must-cover candidate gets a line (excerpt unless
 // it is upgraded to full text), then depth follows with the rest of the
 // budget. Maps are keyed by event ID; the token counts are what the
@@ -374,12 +374,12 @@ type coveragePlan struct {
 	fullToks    int
 	excerptUsed int
 	// ranking holds the candidates in selection (score) order — the tail
-	// offer (gap 2) walks it, never the sequence order.
+	// offer walks it, never the sequence order.
 	ranking []retrievalCandidate
 }
 
-// planSelection plans one section's rendering, coverage before depth
-// (gap 3), within budget tokens:
+// planSelection plans one section's rendering, coverage before depth,
+// within budget tokens:
 //
 //   - If everything fits, everything renders as full text (unchanged).
 //   - Step A: every must-cover candidate gets a marked excerpt line,
