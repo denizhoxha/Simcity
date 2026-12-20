@@ -154,9 +154,12 @@ func TestPrivateSentCrashRecoveryThreeWayCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Restart over the same data dir, re-apply the same decision.
+	// Restart over the same data dir, re-apply the same decision. The
+	// session ID is passed explicitly: session IDs are time-based with
+	// one-second resolution, and resuming without the ID can derive a
+	// different ID when the clock crosses a second (issue #6).
 	hub2, _, err := world.BootstrapSession(ctx, world.BootstrapOptions{
-		DataDir: dir, Topic: "three-way crash",
+		DataDir: dir, SessionID: hub.SessionID(), Topic: "three-way crash",
 	}, queue.New())
 	if err != nil {
 		t.Fatalf("resume: %v", err)
@@ -256,7 +259,10 @@ func TestOldSessionWithoutSentStreamLoads(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hub2, _, err := world.BootstrapSession(ctx, world.BootstrapOptions{DataDir: dir, Topic: "old session"}, queue.New())
+	// Resume with the created session's ID: without it, a second boundary
+	// between the two calls derives a different time-based session ID
+	// (issue #6, flaky "new session requires agents").
+	hub2, _, err := world.BootstrapSession(ctx, world.BootstrapOptions{DataDir: dir, SessionID: hub.SessionID(), Topic: "old session"}, queue.New())
 	if err != nil {
 		t.Fatalf("resume old session: %v", err)
 	}
