@@ -90,6 +90,7 @@ app)
   rm -rf "$outdir/Corridor.app"
   ditto mac-ui/CorridorUI.app "$outdir/Corridor.app"
   ver="${tag#app-}"
+  ver="${ver#v}"   # app releases are named Corridor-<version>, without the v
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $ver" \
     "$outdir/Corridor.app/Contents/Info.plist" 2>/dev/null \
     || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $ver" \
@@ -123,15 +124,22 @@ upload)
     echo "release: dist/$tag does not exist; run engine or app first" >&2
     exit 1
   fi
-  (cd "$outdir" && find . -type f ! -name SHA256SUMS.txt -exec shasum -a 256 {} + \
-    | sed 's|\./||' | sort -k2 > SHA256SUMS.txt)
-  files=("$outdir"/*)
-  if gh release view "$tag" >/dev/null 2>&1; then
-    gh release upload "$tag" "${files[@]}" --clobber
-  else
-    gh release create "$tag" "${files[@]}"
+  # Publish the top-level artifacts only; the app bundle directory stays local.
+  files=()
+  while IFS= read -r -d '' f; do
+    files+=("$f")
+  done < <(find "$outdir" -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0)
+  if [ "${#files[@]}" -eq 0 ]; then
+    echo "release: dist/$tag has no artifacts to publish" >&2
+    exit 1
   fi
-  echo "release: $tag published on GitHub with ${#files[@]} file(s)"
+  (cd "$outdir" && shasum -a 256 "${files[@]##*/}" | sort -k2 > SHA256SUMS.txt)
+  if gh release view "$tag" >/dev/null 2>&1; then
+    gh release upload "$tag" "${files[@]}" "$outdir/SHA256SUMS.txt" --clobber
+  else
+    gh release create "$tag" "${files[@]}" "$outdir/SHA256SUMS.txt"
+  fi
+  echo "release: $tag published on GitHub with $((${#files[@]} + 1)) file(s)"
   ;;
 
 *)
