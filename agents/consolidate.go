@@ -150,7 +150,7 @@ func (a *Agent) consolidateOverflow(ctx context.Context, endPass bool) (Consolid
 		w.stream = stream // was never assigned: cursors collapsed under ""
 		w.maxSeq = cursor
 		for _, ev := range events {
-			if ev.EventType == types.EventLifecycle {
+			if ev.EventType == types.EventLifecycle || types.IsWaitEventType(ev.EventType) {
 				continue // control plane, not conversation: never consolidated, never cited
 			}
 			line := formatEventLine(ev)

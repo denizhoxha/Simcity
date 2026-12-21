@@ -141,7 +141,7 @@ struct SessionRow: View {
                 StateBadge(state: session.state, live: live)
             }
             Text(session.topic).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            Text("\(session.agents.count) agents" + (session.goalSummary.isEmpty ? "" : " · goal"))
+            Text("\(session.agents.count) agents" + (session.goalSummary.isEmpty ? "" : " · goal") + (session.human.map { " · \($0.name) seated" } ?? ""))
                 .font(.caption2).foregroundStyle(.tertiary)
         }
         .padding(.vertical, 2)
@@ -182,13 +182,16 @@ struct SessionDetail: View {
             Divider()
             TabView(selection: $tab) {
                 StageView(session: session).tabItem { Text("Stage") }.tag(5)
-                TranscriptView(rooms: session.activeRooms).tabItem { Text("Conversation") }.tag(0)
+                TranscriptView(rooms: session.activeRooms, playerView: session.playerView).tabItem { Text("Conversation") }.tag(0)
                 StateView(session: session).tabItem { Text("Session & whiteboard") }.tag(1)
                 AgentsView(session: session).tabItem { Text("Agents") }.tag(2)
                 DashboardView(session: session).tabItem { Text("Dashboard") }.tag(3)
                 LogView(run: run, sessionID: session.id).tabItem { Text("Engine log") }.tag(4)
             }
             .padding(8)
+            if session.human != nil {
+                SeatPanel(session: session)
+            }
         }
     }
 }
@@ -224,13 +227,15 @@ struct GoalBar: View {
 struct TranscriptView: View {
     @EnvironmentObject var store: Store
     var rooms: [RoomInfo] = []
+    /// A person is seated: private messages are limited to their own.
+    var playerView = false
     @State private var showPrivate = false
     @State private var follow = true
     @State private var room: String?
 
     var merged: [Ev] {
         var all = store.publicEvents.filter { room == nil || $0.room == room } + store.systemEvents
-        if showPrivate {
+        if showPrivate || playerView {
             let members = rooms.first { $0.id == room }?.members
             all += store.privateEvents.filter { ev in
                 guard let members else { return true }
@@ -253,7 +258,12 @@ struct TranscriptView: View {
                 }
             }
             HStack {
-                Toggle("Show private messages (observer view)", isOn: $showPrivate)
+                if playerView {
+                    Label("Player view: you see your own private messages only, until the session ends", systemImage: "person.fill")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Toggle("Show private messages (observer view)", isOn: $showPrivate)
+                }
                 Toggle("Follow", isOn: $follow)
                 Spacer()
                 Text("\(store.publicEvents.filter { $0.type == "message" }.count) public · \(store.privateEvents.count) private")
@@ -323,6 +333,21 @@ struct EventRow: View {
         case "private_whisper_stub", "private_note_stub":
             Label("\(ev.actor) \(ev.payload["stub"] as? String ?? "passes a private message")", systemImage: "lock")
                 .font(.caption).foregroundStyle(.secondary)
+        case "waiting_for":
+            Label("The room waits for \(ev.payload["human"] as? String ?? ""), asked by \(ev.payload["asked_by"] as? String ?? "")", systemImage: "hourglass")
+                .font(.caption.weight(.medium)).foregroundStyle(.orange)
+                .frame(maxWidth: .infinity).padding(.vertical, 4)
+        case "wait_closed":
+            let who = ev.payload["human"] as? String ?? ""
+            let line: String = {
+                switch ev.payload["reason"] as? String ?? "" {
+                case "answered": return "\(who) answered"
+                case "passed": return "\(who) passed; the room carries on"
+                case "left": return "\(who) left; the room carries on"
+                default: return "\(who) did not answer in time; the room carries on"
+                }
+            }()
+            banner(line, color: .secondary)
         case "goal_reached":
             banner("Goal reached: \(ev.payload["key"] as? String ?? "") = \(compactJSON(ev.payload["value"]))", color: .green)
         case "lifecycle":
@@ -380,6 +405,7 @@ struct StateView: View {
         if let ended { out.append(("Ended because", ended)) }
         out += [
             ("Agents", session.agents.joined(separator: ", ")),
+            ("Seated person", session.human.map { h in "\(h.name)\(h.role.isEmpty ? "" : ", \(h.role)") · \(h.camouflaged ? "camouflaged (agents are not told)" : "disclosed") · rooms wait \(h.waitSeconds) s" } ?? "none"),
             ("Rooms", session.activeRooms.isEmpty ? "one shared room" : session.activeRooms.map { "\($0.id): \($0.members.joined(separator: ", "))" }.joined(separator: "\n")),
             ("Limits", limits.isEmpty ? "none" : limits.joined(separator: " · ")),
             ("Goal", session.goalSummary.isEmpty ? "none" : session.goalSummary),
@@ -558,6 +584,32 @@ struct NewSessionSheet: View {
                         }
                     }
                 }
+                Section("Take a seat") {
+                    if !store.engineSupportsHumans {
+                        Label("The installed engine cannot seat a person yet. That arrives with the next engine release.", systemImage: "info.circle")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Toggle("Join this session yourself", isOn: $form.seatOn)
+                        if form.seatOn {
+                            Text("You take part like any agent: speak, whisper, endorse, or stay silent. When an agent names you in a room, the room waits for your answer, then carries on.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            TextField("Your name", text: $form.seatName)
+                            TextField("Your role (optional)", text: $form.seatRole)
+                            Picker("The agents", selection: $form.seatCamouflaged) {
+                                Text("know you are a person").tag(false)
+                                Text("are not told (camouflaged)").tag(true)
+                            }
+                            Stepper("A room waits \(form.seatWaitSeconds / 60) min \(form.seatWaitSeconds % 60) s for your answer", value: $form.seatWaitSeconds, in: 15...900, step: 15)
+                            if form.useRooms {
+                                Text("Your rooms").font(.caption).foregroundStyle(.secondary)
+                                FlowChips(agents: form.rooms.map(\.name), selected: $form.seatRooms)
+                            }
+                            if let problem = form.seatProblem {
+                                Label(problem, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                }
                 Section("Limits") {
                     Stepper("Max model calls: \(form.maxCalls == 0 ? "unlimited" : String(form.maxCalls))", value: $form.maxCalls, in: 0...2000, step: 10)
                     Stepper("Max duration: \(form.maxWallClockMin == 0 ? "unlimited" : "\(form.maxWallClockMin) min")", value: $form.maxWallClockMin, in: 0...600, step: 5)
@@ -623,7 +675,7 @@ struct NewSessionSheet: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(form.selectedAgents.count < 2 || form.roomsProblem(agents: agents) != nil)
+                .disabled(form.selectedAgents.count < (form.seatOn ? 1 : 2) || form.roomsProblem(agents: agents) != nil || form.seatProblem != nil)
             }
             .padding(14)
         }

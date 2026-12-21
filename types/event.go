@@ -123,7 +123,18 @@ const (
 	EventGoalReached EventType = "goal_reached" // the session goal holds; the session will end
 	EventGoalHolding EventType = "goal_holding" // the goal holds, waiting out hold_events
 	EventGoalLost    EventType = "goal_lost"    // the goal was lost during a hold; the session continues
+	// Courtesy wait for a human participant, committed to the room's
+	// stream: the room waits for the person an agent addressed by name.
+	// Control plane: waiting_for wakes nobody; wait_closed wakes the
+	// room's agents so the conversation carries on.
+	EventWaitingFor EventType = "waiting_for"
+	EventWaitClosed EventType = "wait_closed"
 )
+
+// IsWaitEventType reports whether t is one of the courtesy wait events.
+func IsWaitEventType(t EventType) bool {
+	return t == EventWaitingFor || t == EventWaitClosed
+}
 
 // IsGoalEventType reports whether t is one of the goal lifecycle events.
 func IsGoalEventType(t EventType) bool {
@@ -141,7 +152,8 @@ func KnownEventType(t EventType) bool {
 		EventPrivateWhisper, EventPrivateWhisperStub,
 		EventPrivateNoteSent, EventPrivateWhisperSent,
 		EventStateChange, EventIntervention, EventLifecycle,
-		EventGoalReached, EventGoalHolding, EventGoalLost:
+		EventGoalReached, EventGoalHolding, EventGoalLost,
+		EventWaitingFor, EventWaitClosed:
 		return true
 	}
 	return false

@@ -48,6 +48,7 @@ func (a *Agent) systemPrompt() string {
 		b.WriteString("Each room has its own conversation, visible only to its members. A say posts to one room: set \"room\" to its id. Omit \"room\" to speak in the room of the events that woke you; when you are in several rooms and none of them woke you, set it explicitly.\n")
 		b.WriteString("You may note or whisper to any agent you share a room with.\n\n")
 	}
+	b.WriteString(a.humanSystemSection())
 	if guidance, ok := a.persona.DecisionGuidanceOverride(); ok {
 		// decision-guidance.md overrides the decision prompt per persona
 		// It is additive to the dossier: the persona keeps who it
@@ -298,6 +299,10 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		head.WriteByte('\n')
 	}
 
+	// --- open courtesy waits for a disclosed human: a fixed section,
+	//     rendered only while one is open in one of the agent's rooms.
+	head.WriteString(a.openWaitSection())
+
 	// --- new events since the last cycle (never truncated, with one
 	//     documented fallback: scored selection if they alone exceed
 	//     the window) -----------------------------------------
@@ -310,7 +315,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		newTokens = EstimateTokens(s.NoEvents)
 	}
 
-	trigSet := TriggerTermSet(a.id, a.hub.Config().Agents, stateKeys(snap), s.Triggers)
+	trigSet := TriggerTermSet(a.id, a.hub.Participants(), stateKeys(snap), s.Triggers)
 
 	// --- candidate sets, computed once: the section budgets are allocated
 	//     against their DEMAND first. -----------------------------
@@ -546,7 +551,7 @@ func (a *Agent) assembleUserPrompt(ctx context.Context, s promptSections) string
 		// the single public section does, inside its share of the budget.
 		for i := range roomSections {
 			rs := &roomSections[i]
-			fmt.Fprintf(&b, "### Room %s (members: %s)\n", rs.room, strings.Join(a.hub.RoomMembers(rs.room), ", "))
+			fmt.Fprintf(&b, "### Room %s (members: %s)\n", rs.room, strings.Join(a.markHumans(a.hub.RoomMembers(rs.room)), ", "))
 			b.WriteString(rs.text)
 			switch {
 			case len(rs.cands) == 0:
@@ -1022,6 +1027,14 @@ func (a *Agent) newEventEntries(s promptSections) []newEventEntry {
 			}
 			if ev.EventType == types.EventLifecycle || types.IsGoalEventType(ev.EventType) {
 				continue // control plane, not conversation
+			}
+			if types.IsWaitEventType(ev.EventType) {
+				// A courtesy wait is told only about a disclosed human:
+				// for a camouflaged one it would give the person away.
+				if line := a.waitEventLine(ev); line != "" {
+					entries = append(entries, newEventEntry{ev: ev, line: line})
+				}
+				continue
 			}
 			if line := formatEventLine(ev); line != "" {
 				entries = append(entries, newEventEntry{ev: ev, line: line})

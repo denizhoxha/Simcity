@@ -103,7 +103,7 @@ func (h *Hub) goalTallyLocked() []GoalTally {
 	}
 	var groups []group
 	seen := map[string]int{}
-	for _, a := range h.cfg.Agents {
+	for _, a := range h.participants() {
 		e, ok := h.state[types.EndorsementKey(g.Key, a)]
 		if !ok || isJSONNull(e.Value) || !g.Allows(e.Value) {
 			continue
@@ -132,7 +132,7 @@ func (h *Hub) goalTallyLocked() []GoalTally {
 // the given value. Caller must hold h.mu.
 func (h *Hub) endorsersOfValueLocked(value json.RawMessage) []string {
 	var out []string
-	for _, a := range h.cfg.Agents {
+	for _, a := range h.participants() {
 		e, ok := h.state[types.EndorsementKey(h.cfg.Goal.Key, a)]
 		if ok && !isJSONNull(e.Value) && canonicalValueEqual(e.Value, value) {
 			out = append(out, a)
@@ -215,7 +215,7 @@ func (h *Hub) evaluateGoalLocked(ctx context.Context, ev *types.Event) {
 	// value reaches the goal at once: agents decide by signatures, but
 	// the operator's direct write is a decision of its own.
 	if g.Endorsements > 1 && ev != nil && ev.EventType == types.EventStateChange &&
-		ev.StreamID == types.StreamState && ev.Actor != "system" && !h.agentExists(ev.Actor) {
+		ev.StreamID == types.StreamState && ev.Actor != "system" && !h.isParticipant(ev.Actor) {
 		var pl types.StateChangePayload
 		if err := json.Unmarshal(ev.Payload, &pl); err == nil && pl.Key == g.Key && g.Allows(pl.Value) {
 			if entry, ok := h.state[g.Key]; ok {

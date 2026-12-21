@@ -74,6 +74,8 @@ type testRunnerOpts struct {
 	// rooms is the static room declaration for the session (nil =
 	// one shared room).
 	rooms *types.RoomsConfig
+	// humans are the session's human seats.
+	humans []types.HumanSeat
 }
 
 func newRunner(t *testing.T, dir string, o testRunnerOpts) *agents.Runner {
@@ -98,6 +100,7 @@ func newRunner(t *testing.T, dir string, o testRunnerOpts) *agents.Runner {
 		cfg.PromptBudget = *o.promptBudget
 	}
 	cfg.Rooms = o.rooms
+	cfg.Humans = o.humans
 	if o.retryBackoff == 0 {
 		cfg.RetryBackoff = 5 * time.Millisecond
 	}

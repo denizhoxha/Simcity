@@ -344,7 +344,7 @@ func sanitizePathComponent(s string) string {
 	return strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(s)
 }
 
-// name matching (namesAgent / wordContains) lives in names.go and is
+// name matching (namesAgent, backed by types.NamesParticipant) lives in names.go and is
 // shared with retrieval salience.
 
 // scorePrivatePresence classifies each event: full text present (recall

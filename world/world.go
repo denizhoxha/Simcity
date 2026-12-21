@@ -73,6 +73,10 @@ type SessionConfig struct {
 	// one shared room (the lobby) with every agent a member. Rooms never
 	// change during a session; on resume the stored declaration wins.
 	Rooms *types.RoomsConfig `json:"rooms,omitempty"`
+	// Humans are the session's human seats: participants that are
+	// people, acting through the session inbox. A session without one
+	// writes no "humans" field.
+	Humans []types.HumanSeat `json:"humans,omitempty"`
 }
 
 // BootstrapOptions describes a session to create or resume.
@@ -100,6 +104,9 @@ type BootstrapOptions struct {
 	// one shared room with every agent a member. On resume the stored
 	// declaration is authoritative and this is ignored.
 	Rooms *types.RoomsConfig
+	// Humans are the human seats of a NEW session; on resume the stored
+	// seats are authoritative and this is ignored.
+	Humans []types.HumanSeat
 }
 
 // BootstrapSession creates or resumes a session: it opens the filesystem
@@ -139,7 +146,7 @@ func BootstrapSession(ctx context.Context, opts BootstrapOptions, q queue.Queue)
 			cfg.SessionID = opts.SessionID
 		}
 		if cfg.Goal != nil {
-			if err := types.ValidateGoalConfig(cfg.Goal, cfg.Agents); err != nil {
+			if err := types.ValidateGoalConfig(cfg.Goal, append(append([]string{}, cfg.Agents...), types.HumanNames(cfg.Humans)...)); err != nil {
 				return nil, false, err
 			}
 		}
@@ -171,8 +178,16 @@ func BootstrapSession(ctx context.Context, opts BootstrapOptions, q queue.Queue)
 	cfg.PromptBudget = opts.PromptBudget
 	cfg.Carryover = opts.Carryover
 	cfg.Rooms = opts.Rooms
+	for _, seat := range opts.Humans {
+		seat.Normalize()
+		cfg.Humans = append(cfg.Humans, seat)
+	}
+	if err := types.ValidateHumans(cfg.Humans, opts.Agents); err != nil {
+		return nil, false, err
+	}
 	if opts.Goal != nil {
-		goal, err := opts.Goal.Resolve(opts.Agents)
+		// The goal majority counts every participant, humans included.
+		goal, err := opts.Goal.Resolve(append(append([]string{}, opts.Agents...), types.HumanNames(cfg.Humans)...))
 		if err != nil {
 			return nil, false, err
 		}
@@ -261,6 +276,9 @@ type Hub struct {
 	goalEnding        bool              // inside commitGoalReachedLocked: nested evaluation is a no-op
 	goalReachedCh     chan GoalProgress // reached-goal notification (buffered 1)
 
+	// Courtesy waits for human participants, by room. Under h.mu.
+	waits map[string]openWait
+
 	// GoalFault is a test seam for crash-recovery tests: it is invoked at
 	// goal commit points; returning an error simulates a crash at that
 	// point. Production code never sets it.
@@ -287,6 +305,7 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 		agentState:    map[string]types.AgentState{},
 		wakeAt:        map[string]time.Time{},
 		goalReachedCh: make(chan GoalProgress, 1),
+		waits:         map[string]openWait{},
 	}
 	// Rebuild stream counters and identity indexes from durable events
 	// (startup reconciliation; also covers crash recovery).
@@ -364,11 +383,15 @@ func newHub(ctx context.Context, cfg SessionConfig, dataDir string, store storag
 					})
 				}
 			}
+			if types.IsWaitEventType(ev.EventType) {
+				h.rebuildWaitLocked(ev)
+			}
 		}
 		h.streamSeq[stream] = next
 	}
-	// Rebuild applied-action set and agent states from durable records.
-	for _, agent := range cfg.Agents {
+	// Rebuild applied-action set and participant states from durable
+	// records (a human's actions are decision records too).
+	for _, agent := range h.participants() {
 		h.agentState[agent] = types.AgentActive
 		entries, err := records.ListRecords(ctx, "decisions", agent)
 		if err != nil {
@@ -426,14 +449,18 @@ func validateConfig(cfg *SessionConfig) error {
 	if cfg.SessionState == "" {
 		cfg.SessionState = types.SessionRunning
 	}
+	if err := types.ValidateHumans(cfg.Humans, cfg.Agents); err != nil {
+		return err
+	}
+	everyone := append(append([]string{}, cfg.Agents...), types.HumanNames(cfg.Humans)...)
 	if cfg.Goal != nil {
-		if err := types.ValidateGoalConfig(cfg.Goal, cfg.Agents); err != nil {
+		if err := types.ValidateGoalConfig(cfg.Goal, everyone); err != nil {
 			return err
 		}
 	}
 	if cfg.Rooms != nil {
 		cfg.Rooms.Normalize()
-		if err := types.ValidateRoomsConfig(cfg.Rooms, cfg.Agents); err != nil {
+		if err := types.ValidateRoomsConfig(cfg.Rooms, everyone); err != nil {
 			return err
 		}
 	}
@@ -442,7 +469,7 @@ func validateConfig(cfg *SessionConfig) error {
 
 func (h *Hub) candidateStreams() []types.StreamID {
 	streams := []types.StreamID{types.StreamPublic, types.StreamState, types.StreamInterventions}
-	for _, a := range h.cfg.Agents {
+	for _, a := range h.participants() {
 		streams = append(streams, types.PrivateStream(a), types.PrivateSentStream(a))
 	}
 	for _, s := range h.roomStreams() {
@@ -493,7 +520,7 @@ func (h *Hub) RoomsForAgent(agentID string) []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.cfg.Rooms == nil {
-		if h.agentExists(agentID) {
+		if h.isParticipant(agentID) {
 			return []string{types.LobbyRoomID}
 		}
 		return nil
@@ -511,7 +538,7 @@ func (h *Hub) RoomMembers(roomID string) []string {
 		if roomID != types.LobbyRoomID {
 			return nil
 		}
-		return append([]string{}, h.cfg.Agents...)
+		return h.participants()
 	}
 	return h.cfg.Rooms.MembersOf(roomID)
 }
@@ -523,7 +550,7 @@ func (h *Hub) SharesRoomWith(a, b string) (string, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.cfg.Rooms == nil {
-		if h.agentExists(a) && h.agentExists(b) {
+		if h.isParticipant(a) && h.isParticipant(b) {
 			return types.LobbyRoomID, true
 		}
 		return "", false
@@ -636,12 +663,16 @@ func (h *Hub) commitLocked(ctx context.Context, ev types.Event, reason queue.Rea
 	// failure never fails a commit and is repaired by RebuildProjections.
 	h.updateProjections(ev)
 
+	// Human participants: a reply closes the room's courtesy wait and an
+	// address opens one — both before this message's wakes go out.
+	h.humanHookLocked(ctx, ev)
+
 	h.dispatchWakesLocked(ev, reason)
 
 	// Goal evaluation runs after the commit, inside this serialized
 	// path: it sees a consistent snapshot and may commit the
 	// durable goal events with the same lock held.
-	if ev.EventType != types.EventLifecycle && !types.IsGoalEventType(ev.EventType) {
+	if ev.EventType != types.EventLifecycle && !types.IsGoalEventType(ev.EventType) && !types.IsWaitEventType(ev.EventType) {
 		evt := ev
 		h.evaluateGoalLocked(ctx, &evt)
 	}
@@ -687,6 +718,17 @@ func (h *Hub) validateEnvelopeLocked(ev *types.Event) error {
 // event processing: recovery comes from cursors + reconciliation.
 func (h *Hub) dispatchWakesLocked(ev types.Event, reason queue.Reason) {
 	targets := h.wakeTargetsLocked(ev)
+	if len(h.cfg.Humans) > 0 {
+		// Human seats are never woken: they read the streams through the
+		// app and act when they choose.
+		kept := make([]string, 0, len(targets))
+		for _, a := range targets {
+			if !h.isHuman(a) {
+				kept = append(kept, a)
+			}
+		}
+		targets = kept
+	}
 	now := time.Now()
 	for _, a := range targets {
 		h.q.Mark(queue.WakeSignal{AgentID: a, Reason: reason})
@@ -708,8 +750,17 @@ func membersExcept(members []string, except string) []string {
 }
 
 func (h *Hub) wakeTargetsLocked(ev types.Event) []string {
-	if ev.EventType == types.EventLifecycle || types.IsGoalEventType(ev.EventType) {
+	if ev.EventType == types.EventLifecycle || types.IsGoalEventType(ev.EventType) || ev.EventType == types.EventWaitingFor {
 		return nil // control plane: no agent wakes
+	}
+	if room, ok := roomOfStream(ev.StreamID); ok {
+		if _, waiting := h.waits[room]; waiting {
+			// Courtesy wait: the room's own events wake none of its
+			// agents until the awaited human answers, passes or the
+			// deadline passes. wait_closed is committed after the wait is
+			// removed, so it wakes the room as usual.
+			return nil
+		}
 	}
 	switch {
 	case types.IsPrivate(ev.StreamID):
@@ -807,7 +858,7 @@ func (h *Hub) subscribedStreams(agentID string) []types.StreamID {
 		streams = append(streams, types.StreamPublic)
 	}
 	streams = append(streams, types.StreamState, types.StreamInterventions)
-	if h.agentExists(agentID) {
+	if h.isParticipant(agentID) {
 		streams = append(streams, types.PrivateStream(agentID))
 	}
 	return streams
@@ -818,7 +869,7 @@ func (h *Hub) subscribedStreams(agentID string) []types.StreamID {
 // Caller must hold h.mu.
 func (h *Hub) isRoomMemberLocked(agentID, roomID string) bool {
 	if h.cfg.Rooms == nil {
-		return roomID == types.LobbyRoomID && h.agentExists(agentID)
+		return roomID == types.LobbyRoomID && h.isParticipant(agentID)
 	}
 	for _, m := range h.cfg.Rooms.MembersOf(roomID) {
 		if m == agentID {
@@ -871,7 +922,7 @@ func (h *Hub) ReadUnread(ctx context.Context, agentID string) (*ReadResult, erro
 func (h *Hub) ListEventsAfter(ctx context.Context, agentID string, stream types.StreamID, afterSeq int64, limit int) ([]types.Event, error) {
 	if types.IsPrivate(stream) {
 		recv, ok := types.PrivateRecipient(stream)
-		if !ok || (!h.agentExists(agentID) || agentID != recv) {
+		if !ok || (!h.isParticipant(agentID) || agentID != recv) {
 			return nil, fmt.Errorf("world: agent %q is not authorized for %s", agentID, stream)
 		}
 	} else if types.IsPrivateSent(stream) {
@@ -906,10 +957,10 @@ func (h *Hub) ListEventsAfter(ctx context.Context, agentID string, stream types.
 		if !ok {
 			return nil, fmt.Errorf("world: agent %q is not a member of the lobby", agentID)
 		}
-		if !h.agentExists(agentID) {
+		if !h.isParticipant(agentID) {
 			return nil, fmt.Errorf("world: unknown agent %q", agentID)
 		}
-	} else if agentID != "" && !h.agentExists(agentID) {
+	} else if agentID != "" && !h.isParticipant(agentID) {
 		return nil, fmt.Errorf("world: unknown agent %q", agentID)
 	}
 	return h.listStream(ctx, stream, afterSeq, limit)
@@ -951,7 +1002,7 @@ func validationErr(code, format string, args ...any) error {
 func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.agentExists(agentID) {
+	if !h.isParticipant(agentID) {
 		return validationErr("unknown_agent", "agent %q is not part of this session", agentID)
 	}
 	if !slices.Contains(types.AcceptableActionSchemaVersions, a.SchemaVersion) {
@@ -983,7 +1034,7 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 		if a.To == agentID {
 			return validationErr("to", "%s recipient must be another agent", a.Action)
 		}
-		if !h.agentExists(a.To) {
+		if !h.isParticipant(a.To) {
 			return validationErr("to", "unknown recipient %q", a.To)
 		}
 		if strings.TrimSpace(a.Text) == "" {
@@ -1053,7 +1104,7 @@ func (h *Hub) ValidateAction(agentID string, a types.Action) error {
 func (h *Hub) checkStateKeyLocked(agentID, key string, value json.RawMessage) error {
 	g := h.cfg.Goal
 	if !strings.Contains(key, "/") {
-		if g != nil && g.Endorsements > 1 && key == g.Key && h.agentExists(agentID) {
+		if g != nil && g.Endorsements > 1 && key == g.Key && h.isParticipant(agentID) {
 			// A direct goal-key write by an agent is applied as its
 			// endorsement; only the world (on quorum) and an operator
 			// intervention set the goal key itself.
@@ -1077,7 +1128,7 @@ func (h *Hub) checkStateKeyLocked(agentID, key string, value json.RawMessage) er
 			return validationErr("key", "endorsement key agent part must be printable text")
 		}
 	}
-	if agent != agentID || !h.agentExists(agentID) {
+	if agent != agentID || !h.isParticipant(agentID) {
 		return validationErr("permission", "agent %q may write only its own endorsement key %q", agentID, types.EndorsementKey(g.Key, agentID))
 	}
 	if !isJSONNull(value) && !g.Allows(value) {
@@ -1169,7 +1220,7 @@ func (h *Hub) ApplyDecision(ctx context.Context, d types.Decision) (ApplyOutcome
 		h.metrics.recordApplyDuplicate()
 		return ApplyOutcome{Duplicate: true}, nil
 	}
-	if !h.agentExists(d.AgentID) {
+	if !h.isParticipant(d.AgentID) {
 		return ApplyOutcome{}, fmt.Errorf("world: unknown agent %q", d.AgentID)
 	}
 	start := time.Now()
@@ -1329,7 +1380,7 @@ func (h *Hub) ResolveSayRoom(agentID string, triggerEvents []types.Event) SayRoo
 	defer h.mu.Unlock()
 	var rooms []string
 	if h.cfg.Rooms == nil {
-		if h.agentExists(agentID) {
+		if h.isParticipant(agentID) {
 			rooms = []string{types.LobbyRoomID}
 		}
 	} else {
@@ -1583,7 +1634,7 @@ func (h *Hub) applyChangeStateLocked(ctx context.Context, d types.Decision) (typ
 	// The decision record keeps the requested key; the committed event
 	// shows what was applied.
 	appliedKey := key
-	if g := h.cfg.Goal; g != nil && g.Endorsements > 1 && key == g.Key && h.agentExists(d.AgentID) {
+	if g := h.cfg.Goal; g != nil && g.Endorsements > 1 && key == g.Key && h.isParticipant(d.AgentID) {
 		appliedKey = types.EndorsementKey(g.Key, d.AgentID)
 	}
 	prev, had := h.state[appliedKey]
@@ -1810,7 +1861,7 @@ func (h *Hub) TransitionSession(ctx context.Context, to types.SessionState, reas
 func (h *Hub) TransitionAgent(ctx context.Context, agentID string, to types.AgentState, reason string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.agentExists(agentID) {
+	if !h.isParticipant(agentID) {
 		return fmt.Errorf("world: unknown agent %q", agentID)
 	}
 	from := h.agentState[agentID]
@@ -1875,12 +1926,14 @@ func (h *Hub) SetAgentSleep(ctx context.Context, agentID string, until *time.Tim
 	return h.saveCheckpoint(ctx, cp)
 }
 
-// AgentStates returns a copy of the agent lifecycle states.
+// AgentStates returns a copy of the participant lifecycle states.
 func (h *Hub) AgentStates() map[string]types.AgentState {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	out := make(map[string]types.AgentState, len(h.cfg.Agents))
-	for _, a := range h.cfg.Agents {
+	// Human seats are included: a session does not complete while a
+	// human is still seated.
+	out := make(map[string]types.AgentState, len(h.cfg.Agents)+len(h.cfg.Humans))
+	for _, a := range h.participants() {
 		st := h.agentState[a]
 		if st == "" {
 			st = types.AgentActive

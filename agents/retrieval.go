@@ -31,6 +31,9 @@ type retrievalCandidate struct {
 func PublicCandidates(events []types.Event) []retrievalCandidate {
 	var out []retrievalCandidate
 	for _, ev := range events {
+		if types.IsWaitEventType(ev.EventType) {
+			continue // courtesy waits are control plane, shown by the waiting line
+		}
 		line, ok := world.RenderTranscriptLine(ev)
 		if !ok {
 			line = formatEventLine(ev)

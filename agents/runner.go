@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"corridor/inbox"
 	"corridor/llm"
 	"corridor/queue"
 	"corridor/types"
@@ -145,6 +146,11 @@ type RunnerConfig struct {
 	// the durable declaration is authoritative and this is ignored.
 	Rooms *types.RoomsConfig
 
+	// Humans are the human seats of a NEW session: participants that are
+	// people and act through the session inbox. On resume the durable
+	// session config is authoritative and this is ignored.
+	Humans []types.HumanSeat
+
 	// FaultHook is a test seam for crash-recovery tests:
 	// it is invoked at lifecycle points; returning an error simulates a
 	// crash at that point. Production code never sets it.
@@ -238,6 +244,7 @@ func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 		PromptBudget:   cfg.PromptBudget,
 		Goal:           cfg.Goal,
 		Rooms:          cfg.Rooms,
+		Humans:         cfg.Humans,
 	}
 	// On resume, the durable session config is authoritative; these options
 	// only apply to a newly created session.
@@ -257,6 +264,10 @@ func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 	// every room is logged once with its member count.
 	if !created && cfg.Rooms != nil {
 		log.Printf("corridor: session %s resumed; the stored rooms are authoritative — the rooms file is ignored", hub.SessionID())
+	}
+	for _, seat := range hub.Humans() {
+		log.Printf("corridor: session %s human seat %s (%s, courtesy wait %s); inbox %s",
+			hub.SessionID(), seat.Name, seat.Disclosure, seat.Wait(), inbox.Dir(hub.SessionDir(), seat.Name))
 	}
 	for _, roomID := range hub.RoomIDs() {
 		log.Printf("corridor: session %s room %s: %d members", hub.SessionID(), roomID, len(hub.RoomMembers(roomID)))
@@ -385,6 +396,34 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	for _, a := range r.agents {
 		go r.agentLoop(r.runCtx, a)
+	}
+
+	// Human seats: one inbox watcher each, and the courtesy-wait clock.
+	// Both stop when Run returns.
+	humanCtx, stopHumans := context.WithCancel(r.runCtx)
+	defer stopHumans()
+	if humans := r.hub.Humans(); len(humans) > 0 {
+		for _, seat := range humans {
+			w := inbox.New(r.hub, seat.Name)
+			go func() {
+				if err := w.Run(humanCtx); err != nil {
+					log.Printf("corridor: session %s inbox %s: %v", r.hub.SessionID(), seat.Name, err)
+					r.hub.RecordProcessError()
+				}
+			}()
+		}
+		go func() {
+			t := time.NewTicker(250 * time.Millisecond)
+			defer t.Stop()
+			for {
+				select {
+				case <-humanCtx.Done():
+					return
+				case now := <-t.C:
+					r.hub.CloseExpiredWaits(humanCtx, now)
+				}
+			}
+		}()
 	}
 
 	// Goal watcher: observes the reached goal and runs

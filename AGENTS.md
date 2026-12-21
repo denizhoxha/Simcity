@@ -35,7 +35,10 @@ gofmt -l . && go vet ./... && go test ./... -race
 
 ## Constraints
 
-- The engine is Go standard library only; one binary, one process.
+- The engine is Go standard library plus fsnotify (file change
+  notifications for the human inbox); one binary, one process. Add another
+  dependency only when it clearly earns its place: simpler, more readable,
+  more maintainable or safer code than writing it by hand.
 - `mac-ui/` is a separate macOS app (Swift) that drives the engine binary;
   it never changes engine behaviour, and the engine never depends on it.
 - Session data under `corridor-data/` is evidence: never rewrite it. Run
