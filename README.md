@@ -330,6 +330,11 @@ starts sessions from a form and shows them live, including an animated
 stage with replay. See `mac-ui/README.md`; a built app is attached to the
 releases.
 
+## Releases
+
+Engine and app releases are built, signed, notarized and published by
+scripts; see `RELEASING.md`.
+
 ## Tests
 
 ```bash

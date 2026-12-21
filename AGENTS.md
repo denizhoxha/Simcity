@@ -33,6 +33,12 @@ labels.
 gofmt -l . && go vet ./... && go test ./... -race
 ```
 
+## Releases
+
+Release only with `scripts/release-engine.sh` and `scripts/release-app.sh`
+(see RELEASING.md). If a release needs a step the scripts lack, add it to
+the scripts first.
+
 ## Constraints
 
 - The engine is Go standard library plus fsnotify (file change
