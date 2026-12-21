@@ -39,6 +39,12 @@ type Agent struct {
 	// budget refused, so the runner counts it as
 	// skipped rather than run.
 	closingSkipped bool
+	// idleWaits counts waits without a sleep in a row with nothing new
+	// in between. The first one self-wakes at once; each further one
+	// delays the self-wake, doubling from the retry backoff up to the
+	// fallback cap, so an agent that keeps choosing to wait does not turn
+	// into a loop of model calls. A real event still wakes it at once.
+	idleWaits int
 }
 
 // resumePending resumes unfinished durable work from the persisted
@@ -282,6 +288,9 @@ func (a *Agent) cycle(ctx context.Context) error {
 	a.consecutiveFailures = 0
 
 	// --- post-action lifecycle ---------------------------
+	if action.Action != types.ActionWait || action.SleepMS > 0 || hasNewEvents(a.id, res) {
+		a.idleWaits = 0
+	}
 	switch action.Action {
 	case types.ActionWait:
 		if action.SleepMS > 0 {
@@ -291,9 +300,15 @@ func (a *Agent) cycle(ctx context.Context) error {
 				return a.handleCycleError(ctx, err)
 			}
 			a.state = types.AgentWaiting
+		} else if a.idleWaits > 0 {
+			// Another wait with nothing new since the last one: cycle
+			// again only after a growing delay, unless an event comes first.
+			a.wakeAfter = time.Now().Add(a.idleBackoff())
+			a.idleWaits++
 		} else {
 			// Consecutive decision cycle without external events:
 			// self-wake once. Autonomy does not mean a busy loop.
+			a.idleWaits = 1
 			a.q.Mark(queue.WakeSignal{AgentID: a.id, Reason: queue.ReasonSelf})
 		}
 	case types.ActionStop:
@@ -492,4 +507,31 @@ func triggerIDs(res *world.ReadResult) []string {
 		}
 	}
 	return ids
+}
+
+// idleBackoff is the delay before the next self-wake after idleWaits
+// waits without a sleep: the retry backoff, doubled per further wait,
+// capped at the fallback cap.
+func (a *Agent) idleBackoff() time.Duration {
+	delay := a.cfg.RetryBackoff
+	for i := 1; i < a.idleWaits && delay < a.cfg.FallbackBackoffCap; i++ {
+		delay *= 2
+	}
+	if delay > a.cfg.FallbackBackoffCap {
+		delay = a.cfg.FallbackBackoffCap
+	}
+	return delay
+}
+
+// hasNewEvents reports whether a read returned anything besides the
+// agent's own writes.
+func hasNewEvents(agentID string, res *world.ReadResult) bool {
+	for _, batch := range res.Batches {
+		for _, ev := range batch {
+			if !isEcho(agentID, ev) {
+				return true
+			}
+		}
+	}
+	return false
 }
