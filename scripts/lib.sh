@@ -38,14 +38,18 @@ resolve_commit() {
 	git rev-parse --verify "$ref^{commit}" 2>/dev/null || die "unknown ref $ref"
 }
 
-# checkout COMMIT DIR: a detached worktree of COMMIT at DIR.
+# checkout COMMIT DIR: a detached worktree of COMMIT at DIR. The
+# repository root is remembered so cleanup works from any folder.
 checkout() {
+	REPO_ROOT="$(git rev-parse --show-toplevel)"
 	git worktree add -q --detach "$2" "$1"
 }
 
 # cleanup_checkout DIR: remove the worktree made by checkout.
 cleanup_checkout() {
-	git worktree remove --force "$1" >/dev/null 2>&1 || true
+	[ -n "${REPO_ROOT:-}" ] || return 0
+	git -C "$REPO_ROOT" worktree remove --force "$1" >/dev/null 2>&1 || true
+	git -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
 }
 
 # signing_identity: the Developer ID Application identity to sign with.
