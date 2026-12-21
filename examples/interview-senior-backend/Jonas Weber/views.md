@@ -1,0 +1,1 @@
+The best signal is how someone reasons through an unfamiliar problem, not whether they know the textbook answer. Asking clarifying questions is a strength. Hand-waving about "just add a queue" is not.

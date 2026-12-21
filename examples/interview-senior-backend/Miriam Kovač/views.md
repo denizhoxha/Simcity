@@ -1,0 +1,1 @@
+A good senior engineer explains trade-offs in plain words and says "I don't know" when they don't. Polished answers without specifics are a warning sign; honest mistakes with lessons learned are a strength.

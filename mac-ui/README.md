@@ -4,13 +4,14 @@ A desktop app for the Corridor engine. It downloads the engine from this
 project's GitHub releases, starts sessions, and shows them live, so nothing
 has to be done in a terminal.
 
-![The stage during a replay](docs/stage.jpg)
+![The stage during a replay](../docs/images/rooms.jpg)
 
 ## Install
 
-Download `Corridor-macOS.zip` from the project's releases, unzip it and move
-`Corridor.app` to Applications. The app is not signed with a Developer ID,
-so the first time open it with right-click → Open.
+Download `Corridor-<version>-macos.zip` from the project's
+[app releases](https://github.com/denizhoxha/Simcity/releases?q=app-v), unzip
+it and move `Corridor.app` to Applications. It is signed with a Developer ID
+and notarized by Apple, so it opens with a double-click.
 
 Requires macOS 14 or later on Apple Silicon, and an OpenAI-compatible chat
 completions endpoint for the agents (a local model server works).
@@ -58,13 +59,11 @@ completions endpoint for the agents (a local model server works).
 - **Casts.** Describe a situation and let the model draft the personas, or
   write them by hand.
 
-![Reactions during a whisper](docs/reactions.jpg)
+![Taking part in an interview: the room waits for the candidate's answer](../docs/images/hero-interview.jpg)
 
-![The dashboard](docs/dashboard.jpg)
+![The dashboard](../docs/images/dashboard.jpg)
 
-![Two rooms sharing one agent](docs/rooms.jpg)
-
-![Seated as the Mayor of Linz while an agent waits for an answer](docs/seat.jpg)
+![Taking a seat when starting a session](../docs/images/new-session.jpg)
 
 ## Where things are kept
 
@@ -82,6 +81,9 @@ Needs Xcode's Swift toolchain. Swift Package Manager fetches two libraries:
 [Lottie](https://github.com/airbnb/lottie-spm) plays the character
 animations and [Pow](https://github.com/EmergeTools/Pow) provides
 transitions.
+
+Releases are built, signed, notarized and published with
+`scripts/release-app.sh`; see [RELEASING.md](../RELEASING.md).
 
 ## Credits
 
