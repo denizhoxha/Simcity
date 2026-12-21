@@ -15,23 +15,17 @@ struct CorridorApp: App {
         WindowGroup("Corridor") {
             RootView()
                 .environmentObject(store)
-                .frame(minWidth: 980, minHeight: 620)
+                .frame(minWidth: 1100, minHeight: 700)
                 .onAppear {
                     store.start()
                     Task { await EngineManager.shared.refresh() }
-                    // Open full screen unless that was turned off in Settings.
-                    if UserDefaults.standard.object(forKey: "startFullScreen") as? Bool ?? true {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                            if let w = NSApp.windows.first(where: { $0.canBecomeMain }), !w.styleMask.contains(.fullScreen) {
-                                w.toggleFullScreen(nil)
-                            }
-                        }
-                    }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     store.stopAll()
                 }
         }
+        // A large window by default; the window's green button still offers full screen.
+        .defaultSize(width: 1500, height: 960)
         Settings {
             SettingsView().environmentObject(store)
         }
@@ -706,13 +700,9 @@ struct SettingsView: View {
     @AppStorage("llmModel") var llmModel: String = "Duckets/Qwen4-35B-A3B-Splash-8bit"
     @AppStorage("llmKeyEnv") var llmKeyEnv: String = ""
     @AppStorage("charactersOn") var charactersOn = true
-    @AppStorage("startFullScreen") var startFullScreen = true
 
     var body: some View {
         Form {
-            Section("Window") {
-                Toggle("Open in full screen", isOn: $startFullScreen)
-            }
             Section("Engine") {
                 TextField("GitHub repository", text: $engine.repo)
                 Toggle("Install new engine versions automatically", isOn: $engine.autoUpdate)
