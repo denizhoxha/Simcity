@@ -1,0 +1,1 @@
+Idempotency and exactly-once effects in payment flows; database transactions and consistency; observability and incident response; pragmatic Go; reasoning about trade-offs rather than reciting patterns.
