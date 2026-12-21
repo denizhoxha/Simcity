@@ -72,6 +72,81 @@ type Metrics struct {
 	goalBestEndorsements int
 	closingTurnsRun      int
 	closingTurnsSkipped  int
+
+	// Human participant counters: nil until a human acts or is addressed,
+	// so a session without a human writes no "human" block.
+	human *humanCounters
+}
+
+type humanCounters struct {
+	actions     map[string]int
+	addressed   int
+	addressedBy map[string]int
+	opened      int
+	answered    int
+	passed      int
+	timedOut    int
+	left        int
+	waitSec     []float64
+}
+
+func (m *Metrics) humanLocked() *humanCounters {
+	if m.human == nil {
+		m.human = &humanCounters{actions: map[string]int{}, addressedBy: map[string]int{}}
+	}
+	return m.human
+}
+
+func (m *Metrics) recordHumanAction(a types.ActionType) {
+	m.mu.Lock()
+	m.humanLocked().actions[string(a)]++
+	m.mu.Unlock()
+}
+
+func (m *Metrics) recordHumanAddressed(by string) {
+	m.mu.Lock()
+	hc := m.humanLocked()
+	hc.addressed++
+	hc.addressedBy[by]++
+	m.mu.Unlock()
+}
+
+func (m *Metrics) recordWaitOpened() {
+	m.mu.Lock()
+	m.humanLocked().opened++
+	m.mu.Unlock()
+}
+
+func (m *Metrics) recordWaitClosed(reason string, waited time.Duration) {
+	m.mu.Lock()
+	hc := m.humanLocked()
+	switch reason {
+	case types.WaitAnswered:
+		hc.answered++
+	case types.WaitPassed:
+		hc.passed++
+	case types.WaitTimedOut:
+		hc.timedOut++
+	case types.WaitLeft:
+		hc.left++
+	}
+	hc.waitSec = append(hc.waitSec, waited.Seconds())
+	m.mu.Unlock()
+}
+
+// HumanMetrics reports how a human participant took part: actions by
+// type, how often agents named them (and who), and how the courtesy
+// waits ended.
+type HumanMetrics struct {
+	Actions        map[string]int `json:"human_actions"`
+	Addressed      int            `json:"human_addressed"`
+	AddressedBy    map[string]int `json:"human_addressed_by"`
+	WaitsOpened    int            `json:"waits_opened"`
+	WaitsAnswered  int            `json:"waits_answered"`
+	WaitsPassed    int            `json:"waits_passed"`
+	WaitsTimedOut  int            `json:"waits_timed_out"`
+	WaitsLeft      int            `json:"waits_left"`
+	WaitSecondsP50 float64        `json:"wait_seconds_p50"`
 }
 
 // MetricsSnapshot is a point-in-time metrics report.
@@ -143,6 +218,8 @@ type MetricsSnapshot struct {
 	GoalBestEndorsements int      `json:"goal_best_endorsements,omitempty"`
 	ClosingTurnsRun      int      `json:"closing_turns_run,omitempty"`
 	ClosingTurnsSkipped  int      `json:"closing_turns_skipped,omitempty"`
+	// Human participant: omitted in sessions without one.
+	Human *HumanMetrics `json:"human,omitempty"`
 }
 
 func (m *Metrics) recordCommit() {
@@ -405,7 +482,28 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 	for k, v := range m.notesByRecipient {
 		recips[k] = v
 	}
+	var human *HumanMetrics
+	if hc := m.human; hc != nil {
+		human = &HumanMetrics{
+			Actions:        map[string]int{},
+			Addressed:      hc.addressed,
+			AddressedBy:    map[string]int{},
+			WaitsOpened:    hc.opened,
+			WaitsAnswered:  hc.answered,
+			WaitsPassed:    hc.passed,
+			WaitsTimedOut:  hc.timedOut,
+			WaitsLeft:      hc.left,
+			WaitSecondsP50: percentile(sortedCopy(hc.waitSec), 50),
+		}
+		for k, v := range hc.actions {
+			human.Actions[k] = v
+		}
+		for k, v := range hc.addressedBy {
+			human.AddressedBy[k] = v
+		}
+	}
 	return MetricsSnapshot{
+		Human:                    human,
 		Commits:                  m.commits,
 		WakeSignalsSent:          m.wakeSignalsSent,
 		LLMCalls:                 m.llmCalls,

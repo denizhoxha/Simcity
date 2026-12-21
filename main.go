@@ -58,6 +58,11 @@ func main() {
 		goalFlag       = flag.String("goal", "", "optional session goal, simple form 'key=value' (string value): the session ends when the goal holds")
 		goalFile       = flag.String("goal-file", "", "optional session goal from a JSON file (full object; -goal and -goal-file are mutually exclusive)")
 		goalEndorse    = flag.String("goal-endorsements", "", "goal endorsements: N | all | majority (default: majority when a goal is set)")
+		humanName      = flag.String("human", "", "NEW sessions: seat one human participant with this name; they act through <session>/inbox/<name>/")
+		humanRole      = flag.String("human-role", "", "human seat: optional role shown to agents (disclosed sessions only)")
+		humanRooms     = flag.String("human-rooms", "", "human seat: comma-separated rooms to sit in (requires -rooms-file; default: the rooms the rooms file lists the human in)")
+		humanCamo      = flag.Bool("human-camouflaged", false, "human seat: list the human like an agent, without telling agents a person is present")
+		humanWait      = flag.Int("human-wait", types.DefaultHumanWaitSeconds, "human seat: seconds a room waits after an agent names the human")
 	)
 	flag.Parse()
 
@@ -153,9 +158,29 @@ func main() {
 		cfg.PromptBudget = pb
 	}
 
+	// Human seat: NEW sessions only; on resume the stored seat wins.
+	var participantNames = personaNames(personas)
+	if *humanName != "" && *sessionID == "" {
+		seat := types.HumanSeat{Name: *humanName, Role: *humanRole, WaitSeconds: *humanWait}
+		if *humanCamo {
+			seat.Disclosure = types.DisclosureCamouflaged
+		}
+		seat.Normalize()
+		if err := types.ValidateHumans([]types.HumanSeat{seat}, participantNames); err != nil {
+			log.Fatalf("corridor: %v", err)
+		}
+		cfg.Humans = []types.HumanSeat{seat}
+		participantNames = append(participantNames, seat.Name)
+	} else if *humanRooms != "" && *humanName == "" {
+		log.Fatalf("corridor: -human-rooms requires -human")
+	}
+
 	// Static rooms: parsed and checked here for NEW sessions; on
 	// resume the stored declaration is authoritative (the runner logs
 	// this).
+	if *roomsFile == "" && *humanRooms != "" && *sessionID == "" {
+		log.Fatalf("corridor: -human-rooms requires -rooms-file (without one the human sits in the shared room)")
+	}
 	if *roomsFile != "" {
 		data, rerr := os.ReadFile(*roomsFile)
 		if rerr != nil {
@@ -166,9 +191,14 @@ func main() {
 			log.Fatalf("corridor: %v", perr)
 		}
 		rooms.Normalize() // omitted caps take the documented defaults
+		if len(cfg.Humans) == 1 && *humanRooms != "" {
+			if err := rooms.AddMember(cfg.Humans[0].Name, strings.Split(*humanRooms, ",")); err != nil {
+				log.Fatalf("corridor: -human-rooms: %v", err)
+			}
+		}
 		if *sessionID != "" {
 			log.Printf("corridor: resuming session %s; the stored rooms are authoritative — the rooms file is ignored", *sessionID)
-		} else if verr := types.ValidateRoomsConfig(rooms, personaNames(personas)); verr != nil {
+		} else if verr := types.ValidateRoomsConfig(rooms, participantNames); verr != nil {
 			log.Fatalf("corridor: %v", verr)
 		}
 		cfg.Rooms = rooms

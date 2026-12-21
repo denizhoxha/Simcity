@@ -26,8 +26,42 @@ struct RoomInfo: Hashable, Identifiable {
     let members: [String]
 }
 
+/// The person seated in a session (one at most).
+struct HumanInfo: Hashable {
+    let name: String
+    let role: String
+    let camouflaged: Bool
+    let waitSeconds: Int
+}
+
+/// A room waiting for the seated person after an agent named them.
+struct OpenWait: Hashable, Identifiable {
+    var id: String { room }
+    let room: String
+    let human: String
+    let askedBy: String
+    let openedAt: Date
+    let deadline: Date
+}
+
+/// What happened to an action the person sent.
+struct InboxResult: Identifiable, Hashable {
+    let id: String
+    let status: String
+    let reason: String
+    let action: String
+    let text: String
+    let processedAt: Date
+}
+
 struct SessionInfo: Identifiable, Hashable {
     var rooms: [RoomInfo] = []
+    var human: HumanInfo? = nil
+    /// Agents and the seated person.
+    var participants: [String] { agents + (human.map { [$0.name] } ?? []) }
+    /// While a person is seated and the session runs, the app shows only what
+    /// their seat may see.
+    var playerView: Bool { human != nil && state != "COMPLETED" }
     /// Rooms that have members; empty when the session has one shared room.
     var activeRooms: [RoomInfo] { rooms.filter { !$0.members.isEmpty } }
     func rooms(of agent: String) -> [String] { activeRooms.filter { $0.members.contains(agent) }.map(\.id) }
@@ -125,6 +159,7 @@ final class Store: ObservableObject {
     @Published var runs: [EngineRun] = []
     @Published var appLog: String = ""
     @Published var lastError: String?
+    @Published var inboxResults: [InboxResult] = []
 
     private var cache: [String: Ev] = [:]
     private var timer: Timer?
@@ -135,24 +170,28 @@ final class Store: ObservableObject {
     var personasDir: String { personasDirOverride.isEmpty ? EngineManager.supportDir + "/casts/personas-at-crisis" : personasDirOverride }
     var engineExists: Bool { FileManager.default.isExecutableFile(atPath: binaryPath) }
 
-    private var roomsSupport: [String: Bool] = [:]
-    /// Whether the engine in use understands rooms (older releases do not).
-    var engineSupportsRooms: Bool {
+    private var helpText: [String: String] = [:]
+    /// The engine's flag list, read once per binary.
+    private var engineHelp: String {
         let path = binaryPath
-        if let known = roomsSupport[path] { return known }
-        guard FileManager.default.isExecutableFile(atPath: path) else { return false }
+        if let known = helpText[path] { return known }
+        guard FileManager.default.isExecutableFile(atPath: path) else { return "" }
         let p = Process(); let pipe = Pipe()
         p.executableURL = URL(fileURLWithPath: path); p.arguments = ["-h"]
         p.standardOutput = pipe; p.standardError = pipe
-        var ok = false
+        var text = ""
         if (try? p.run()) != nil {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
-            ok = (String(data: data, encoding: .utf8) ?? "").contains("rooms-file")
+            text = String(data: data, encoding: .utf8) ?? ""
         }
-        roomsSupport[path] = ok
-        return ok
+        helpText[path] = text
+        return text
     }
+    /// Whether the engine in use understands rooms (older releases do not).
+    var engineSupportsRooms: Bool { engineHelp.contains("rooms-file") }
+    /// Whether the engine in use can seat a person.
+    var engineSupportsHumans: Bool { engineHelp.contains("human-camouflaged") }
 
     var selected: SessionInfo? { sessions.first { $0.id == selectedID } }
 
@@ -206,8 +245,15 @@ final class Store: ObservableObject {
                     (r["id"] as? String).map { RoomInfo(id: $0, members: r["members"] as? [String] ?? []) }
                 }
             }
+            var human: HumanInfo?
+            if let h = (cfg["humans"] as? [[String: Any]])?.first, let name = h["name"] as? String {
+                human = HumanInfo(name: name, role: h["role"] as? String ?? "",
+                                  camouflaged: (h["disclosure"] as? String) == "camouflaged",
+                                  waitSeconds: (h["wait_seconds"] as? Int).flatMap { $0 > 0 ? $0 : nil } ?? 180)
+            }
             out.append(SessionInfo(
                 rooms: rooms,
+                human: human,
                 id: cfg["session_id"] as? String ?? name,
                 path: path,
                 topic: cfg["topic"] as? String ?? "",
@@ -270,7 +316,14 @@ final class Store: ObservableObject {
             priv += loadEvents(dir: s.path + "/events/private/" + agent)
         }
         priv.sort { $0.createdAt < $1.createdAt }
+        if s.playerView, let me = s.human?.name {
+            // Player view: only the person's own private messages.
+            priv = priv.filter { $0.actor == me || $0.stream == "private:" + me }
+        }
         if priv.count != privateEvents.count { privateEvents = priv }
+
+        let results = s.human.map { loadInboxResults(session: s, human: $0.name) } ?? []
+        if results != inboxResults { inboxResults = results }
 
         let st = loadEvents(dir: s.path + "/events/state")
         if st.count != stateEvents.count {
@@ -310,6 +363,70 @@ final class Store: ObservableObject {
         } else {
             metrics = []
             metricsRaw = [:]
+        }
+    }
+
+    /// Rooms currently waiting for the seated person.
+    var openWaits: [OpenWait] {
+        var open: [String: OpenWait] = [:]
+        for ev in publicEvents where ev.type == "waiting_for" || ev.type == "wait_closed" {
+            let room = ev.payload["room"] as? String ?? ev.room
+            if ev.type == "waiting_for" {
+                open[room] = OpenWait(room: room, human: ev.payload["human"] as? String ?? "",
+                                      askedBy: ev.payload["asked_by"] as? String ?? "",
+                                      openedAt: parseDate(ev.payload["opened_at"]),
+                                      deadline: parseDate(ev.payload["deadline"]))
+            } else {
+                open[room] = nil
+            }
+        }
+        return open.values.sorted { $0.room < $1.room }
+    }
+
+    static func inboxDir(session: SessionInfo, human: String) -> String {
+        session.path + "/inbox/" + human
+    }
+
+    private func loadInboxResults(session: SessionInfo, human: String) -> [InboxResult] {
+        var out: [InboxResult] = []
+        for sub in ["done", "rejected"] {
+            let dir = Store.inboxDir(session: session, human: human) + "/" + sub
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] where name.hasSuffix(".json") && !name.hasPrefix(".") {
+                guard let d = jsonObject(atPath: dir + "/" + name) else { continue }
+                let action = d["action"] as? [String: Any] ?? [:]
+                out.append(InboxResult(id: d["id"] as? String ?? name, status: d["status"] as? String ?? sub,
+                                       reason: d["reason"] as? String ?? "", action: action["action"] as? String ?? "",
+                                       text: action["text"] as? String ?? "", processedAt: parseDate(d["processed_at"])))
+            }
+        }
+        return out.sorted { $0.processedAt > $1.processedAt }
+    }
+
+    /// Actions written to the inbox that the engine has not picked up yet.
+    func pendingActions(_ s: SessionInfo) -> Int {
+        guard let me = s.human?.name else { return 0 }
+        let dir = Store.inboxDir(session: s, human: me)
+        return ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.count
+    }
+
+    /// Sends one action for the seated person: written under a temporary name
+    /// and renamed into the inbox, so the engine never reads half a file.
+    func submit(_ s: SessionInfo, _ action: [String: Any]) {
+        guard let me = s.human?.name else { return }
+        let dir = Store.inboxDir(session: s, human: me)
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            var body = action
+            let id = String(Int(Date().timeIntervalSince1970 * 1000)) + "-" + UUID().uuidString.prefix(8)
+            body["id"] = id
+            body["schema_version"] = 2
+            let data = try JSONSerialization.data(withJSONObject: body)
+            let tmp = dir + "/." + id + ".json.tmp"
+            try data.write(to: URL(fileURLWithPath: tmp))
+            try fm.moveItem(atPath: tmp, toPath: dir + "/" + id + ".json")
+        } catch {
+            lastError = "Could not send your action: \(error.localizedDescription)"
         }
     }
 
@@ -514,6 +631,25 @@ struct NewSessionForm {
         return nil
     }
 
+    // Taking a seat: one person joins the session as a participant.
+    var seatOn = false
+    var seatName = ""
+    var seatRole = ""
+    var seatCamouflaged = false
+    var seatWaitSeconds = 180
+    /// The rooms the person sits in (room draft names), when rooms are on.
+    var seatRooms: Set<String> = []
+
+    var seatProblem: String? {
+        guard seatOn else { return nil }
+        let name = seatName.trimmingCharacters(in: .whitespaces)
+        if name.isEmpty { return "Enter your name to take a seat." }
+        if selectedAgents.contains(name) { return "\(name) is already an agent's name." }
+        if name.contains("/") || name.hasPrefix(".") { return "Your name may not contain / or start with a dot." }
+        if useRooms && seatRooms.intersection(rooms.map(\.name)).isEmpty { return "Choose at least one room to sit in." }
+        return nil
+    }
+
     var topic: String = ""
     var castPath: String = ""
     var selectedAgents: Set<String> = []
@@ -567,6 +703,14 @@ struct NewSessionForm {
             if let data = try? JSONSerialization.data(withJSONObject: file) {
                 FileManager.default.createFile(atPath: path, contents: data)
                 a += ["-rooms-file", path]
+            }
+        }
+        if seatOn, seatProblem == nil {
+            a += ["-human", seatName.trimmingCharacters(in: .whitespaces), "-human-wait", String(seatWaitSeconds)]
+            if !seatRole.trimmingCharacters(in: .whitespaces).isEmpty { a += ["-human-role", seatRole] }
+            if seatCamouflaged { a += ["-human-camouflaged"] }
+            if useRooms, !rooms.isEmpty {
+                a += ["-human-rooms", rooms.map(\.name).filter(seatRooms.contains).joined(separator: ",")]
             }
         }
         if maxWallClockMin > 0 { a += ["-max-wall-clock", String(maxWallClockMin * 60)] }

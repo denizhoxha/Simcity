@@ -183,7 +183,7 @@ struct StageView: View {
     /// One table per room that has members; a single table when the session
     /// has one shared room. Tables are laid out on a grid.
     private func tables(in size: CGSize) -> (tables: [StageTable], seat: CGFloat, goal: CGPoint) {
-        let rooms = session.activeRooms.isEmpty ? [RoomInfo(id: "lobby", members: session.agents)] : session.activeRooms
+        let rooms = session.activeRooms.isEmpty ? [RoomInfo(id: "lobby", members: session.participants)] : session.activeRooms
         let n = rooms.count
         let cols = n == 1 ? 1 : (n == 2 ? 2 : Int(ceil(sqrt(Double(n)))))
         let rows = Int(ceil(Double(n) / Double(cols)))
@@ -245,18 +245,26 @@ struct StageView: View {
                         ForEach(t.members, id: \.self) { a in
                             CharacterSeat(name: a,
                                           size: layout.seat,
-                                          among: session.agents,
+                                          among: session.participants,
                                           failed: store.agentRows.first { $0.name == a }?.state == "FAILED",
                                           speaking: player.speaker == a && (!multi || player.speakerRoom == t.room),
                                           said: player.said[a] ?? 0,
                                           endorsed: player.endorsed[a],
                                           emote: player.emotes[a],
                                           bridges: multi && session.rooms(of: a).count > 1)
+                                .overlay(alignment: .topTrailing) {
+                                    if a == session.human?.name { PersonBadge(size: max(16, layout.seat * 0.26)) }
+                                }
+                                .overlay {
+                                    if a == session.human?.name, let w = store.openWaits.first(where: { $0.human == a && $0.room == t.room }) {
+                                        WaitRing(wait: w, size: layout.seat * 1.25)
+                                    }
+                                }
                                 .position(spots[t.room + "|" + a] ?? t.center)
                         }
                     }
                     if !player.caption.isEmpty {
-                        DialogueBox(speaker: player.speaker, room: multi ? player.speakerRoom : "", among: session.agents, text: player.caption)
+                        DialogueBox(speaker: player.speaker, room: multi ? player.speakerRoom : "", among: session.participants, text: player.caption)
                             .frame(maxWidth: min(980, size.width * 0.8))
                             .position(x: size.width / 2, y: size.height - dialogueStrip / 2 - 2)
                             .id(player.caption)
@@ -291,7 +299,7 @@ struct StageView: View {
     }
 
     private func resync() {
-        player.sync(sessionID: session.id, agents: session.agents, events: allEvents, goalKey: session.goalKey)
+        player.sync(sessionID: session.id, agents: session.participants, events: allEvents, goalKey: session.goalKey)
     }
 
     /// The seat of an agent: in the given room when it sits there, else its first seat.

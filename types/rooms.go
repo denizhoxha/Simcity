@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
 )
 
 // Static room declaration for a session. A room is a public stream with
@@ -111,6 +112,35 @@ func ValidateRoomsConfig(c *RoomsConfig, agents []string) error {
 		}
 		if roomsPerAgent[a] == 0 {
 			return fmt.Errorf("rooms: agent %q is in no room", a)
+		}
+	}
+	return nil
+}
+
+// AddMember adds a participant to declared rooms (ids trimmed; a room
+// already listing the participant is left as is).
+func (c *RoomsConfig) AddMember(name string, roomIDs []string) error {
+	for _, id := range roomIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		found := false
+		for i := range c.Rooms {
+			if c.Rooms[i].ID != id {
+				continue
+			}
+			found = true
+			listed := false
+			for _, m := range c.Rooms[i].Members {
+				listed = listed || m == name
+			}
+			if !listed {
+				c.Rooms[i].Members = append(c.Rooms[i].Members, name)
+			}
+		}
+		if !found {
+			return fmt.Errorf("rooms: unknown room %q", id)
 		}
 	}
 	return nil

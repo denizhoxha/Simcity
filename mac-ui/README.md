@@ -38,6 +38,16 @@ completions endpoint for the agents (a local model server works).
   per room, with a dotted link for an agent who sits at two; the
   conversation can be filtered by room. Rooms need an engine that supports
   them; with an older engine the form says so.
+- **Take a seat.** Join a session yourself: give your name, an optional
+  role, your rooms, and whether the agents are told you are a person. You
+  sit at the table with a person badge and talk through the bar under the
+  tabs: say something in a room, whisper to someone you share a room with,
+  endorse an outcome, or leave. When an agent names you, a banner and a
+  sound tell you, the room waits with a countdown ring around your
+  character, and you can answer, pass, or let the time run out. While you
+  are seated the app shows only what your seat may see: other people's
+  whispers stay hidden until the session ends. Needs an engine that
+  supports it; with an older engine the form says so.
 - **Dashboard.** Headline numbers as tiles that open their details when
   clicked, activity over time, who did what, the mix of actions, who
   whispered to whom, speed and memory. Clicking an agent focuses every
@@ -53,6 +63,8 @@ completions endpoint for the agents (a local model server works).
 ![The dashboard](docs/dashboard.jpg)
 
 ![Two rooms sharing one agent](docs/rooms.jpg)
+
+![Seated as the Mayor of Linz while an agent waits for an answer](docs/seat.jpg)
 
 ## Where things are kept
 

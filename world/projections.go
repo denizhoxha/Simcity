@@ -43,6 +43,15 @@ func RenderTranscriptLine(ev types.Event) (string, bool) {
 			return "", false
 		}
 		return fmt.Sprintf("- [%d] %s INTERVENTION from %s: %s", ev.StreamSeq, ts, pl.Source, pl.Text), true
+	case types.EventWaitingFor, types.EventWaitClosed:
+		var pl types.WaitPayload
+		if err := json.Unmarshal(ev.Payload, &pl); err != nil {
+			return "", false
+		}
+		if ev.EventType == types.EventWaitingFor {
+			return fmt.Sprintf("- [%d] %s (the room waits for %s, addressed by %s)", ev.StreamSeq, ts, pl.Human, pl.AskedBy), true
+		}
+		return fmt.Sprintf("- [%d] %s (the wait for %s ended: %s)", ev.StreamSeq, ts, pl.Human, pl.Reason), true
 	default:
 		return "", false
 	}

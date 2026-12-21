@@ -9,7 +9,7 @@ versioned vocabulary, and whisper to each other over a private channel whose
 war room, crisis cabinet, anything else — is just the topic string you feed
 it; the engine is scenario-agnostic.
 
-- **Stack:** Go, stdlib only. Modules: `types → storage → queue → llm → world → agents`, one binary, one process, one LLM endpoint.
+- **Stack:** Go standard library plus [fsnotify](https://github.com/fsnotify/fsnotify) for file change notifications. Modules: `types → storage → queue → llm → world → inbox → agents`, one binary, one process, one LLM endpoint.
 
 ## Action vocabulary
 
@@ -66,6 +66,52 @@ session is unchanged.
 - The prompt shows one subsection per room the agent is in, headed by the
   room's id and members; its budget share is divided among its rooms, with
   the room that triggered the cycle getting at least half.
+
+## A human participant
+
+One person can take a seat in a session and take part like any agent:
+speak in their rooms, whisper, endorse an outcome, write to the shared
+state, stay silent or leave. Agents can address them, whisper to them or
+ignore them; the person may ignore the agents just as well.
+
+```bash
+./corridor -topic "..." -human "Anna Berger" -human-role "Mayor of Linz"
+./corridor -topic "..." -rooms-file rooms.json -human "Anna Berger" -human-rooms cabinet
+```
+
+- **Same rules.** The seat is a participant for every world rule: room
+  membership and caps, who may whisper to whom, endorsing only one's own
+  key, and the goal majority (three agents and a person: a majority is
+  three). The person makes no model calls and uses no call, token or cost
+  budget.
+- **Inbox.** The person's actions arrive as JSON files in
+  `<session>/inbox/<name>/`, in the agents' action vocabulary plus an `id`:
+  `{"id":"a1","action":"say","text":"...","room":"cabinet"}`. Write each
+  file under a temporary name (starting with `.` or ending in `.tmp`) and
+  rename it into place. The engine applies it, then moves it to `done/` or
+  `rejected/` with the outcome and reason. The id makes it idempotent: the
+  same id commits once, across restarts too. Files written while the engine
+  is stopped are applied on resume.
+- **Courtesy wait.** When an agent's message in a room names the person,
+  that room waits for them (`-human-wait`, default 180 seconds): its own
+  messages wake none of its agents until the person answers there, passes
+  (`{"action":"wait"}`, optionally with a `room`), leaves, or the time runs
+  out. Agents woken by something else (a whisper, another room) act
+  normally, and what they say in the waiting room is accepted. The wait is
+  recorded as `waiting_for` and `wait_closed` events in the room's stream.
+  A whisper to the person never opens a wait.
+- **Disclosure.** By default agents are told the person is human: they are
+  marked in the participant and member lists and agents see when a room is
+  waiting for them. With `-human-camouflaged` the person is listed like any
+  participant and no prompt mentions a person or a wait; `session.json` and
+  the metrics still record who is human.
+- **Ending.** A session does not end because every agent stopped while the
+  person is still seated; it ends when everyone has stopped, or on a cap or
+  the goal. Leaving is `{"action":"stop"}`. The session-end pass runs for
+  agents only.
+- **Metrics.** `metrics.json` gains a `human` block: actions by type, how
+  often agents named the person and who did, and how waits ended
+  (answered, passed, timed out, left) with the median wait.
 
 ## Agent memory
 
@@ -253,6 +299,10 @@ Useful flags:
 | `-consolidate-above` | new sessions only: in-cycle consolidation trigger in tokens (default 1500) |
 | `-goal`, `-goal-file` | optional session goal (see *Ending a session*); stored goal wins on resume |
 | `-goal-endorsements` | goal endorsements: `N`, `all` or `majority` (default `majority`) |
+| `-human`, `-human-role` | new sessions only: seat one person with this name and optional role (see *A human participant*) |
+| `-human-rooms` | the person's rooms, comma-separated (with `-rooms-file`); without a rooms file they sit in the shared room |
+| `-human-camouflaged` | do not tell agents the person is human |
+| `-human-wait` | seconds a room waits after an agent names the person (default 180) |
 | `-conflict-policy` | world-state conflict policy, `lww` (default) or `reject` |
 | `-llm-key-env` | name of the environment variable holding the endpoint API key |
 | `-temperature`, `-max-repair` | sampling temperature (0.7); repair attempts on invalid model output (3) |
@@ -263,7 +313,8 @@ Everything lands under `-data-dir` (default `corridor-data/<session>/`):
 `private-sent/<sender>/`, and `rooms/<id>/` per room when a rooms
 declaration is in effect), `decisions/`, `checkpoints/`, `projections/`
 (public transcript, state snapshot, observer-only private index),
-`memory/<agent>/index.jsonl` (consolidated notes) and
+`memory/<agent>/index.jsonl` (consolidated notes), `inbox/<person>/` (a
+seated person's actions and their outcomes) and
 `artifacts/metrics.json` — including `actions_by_type`,
 `notes_sent_by_recipient` and the memory counters above, so memory and
 whisper activity are visible without manual counting. Cross-session
