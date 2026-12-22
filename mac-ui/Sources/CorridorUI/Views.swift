@@ -38,6 +38,7 @@ struct RootView: View {
     @State private var showNew = false
     @State private var showCast = false
     @State private var newCastPath = ""
+    @State private var sessionToDelete: SessionInfo?
 
     var body: some View {
         NavigationSplitView {
@@ -47,6 +48,13 @@ struct RootView: View {
                         SessionRow(session: s, live: store.run(for: s.id)?.running ?? false)
                             .tag(s.id)
                             .transition(.move(edge: .top).combined(with: .opacity))
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    sessionToDelete = s
+                                } label: {
+                                    Label("Delete…", systemImage: "trash")
+                                }
+                            }
                     }
                 }
             }
@@ -54,6 +62,12 @@ struct RootView: View {
             .navigationSplitViewColumnWidth(min: 250, ideal: 290)
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 6) {
+                    if store.isDeleting {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Deleting session…").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     EngineBadge()
                     Button {
                         showNew = true
@@ -93,6 +107,25 @@ struct RootView: View {
         .alert("Problem", isPresented: Binding(get: { store.lastError != nil }, set: { if !$0 { store.lastError = nil } })) {
             Button("OK") { store.lastError = nil }
         } message: { Text(store.lastError ?? "") }
+        .confirmationDialog(
+            "Delete session?",
+            isPresented: Binding(get: { sessionToDelete != nil }, set: { if !$0 { sessionToDelete = nil } }),
+            titleVisibility: .visible) {
+            Button("Delete", role: .destructive) {
+                if let s = sessionToDelete { store.deleteSession(s) }
+                sessionToDelete = nil
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            if let s = sessionToDelete {
+                let live = store.run(for: s.id)?.running ?? false
+                Text("""
+                \(s.id), created \(s.createdAt.formatted(date: .abbreviated, time: .shortened)).
+
+                This removes the session folder and all of its data — events, decisions, checkpoints, projections, memory and artifacts — permanently. It cannot be undone.\(live ? "\n\nThe session is running; Corridor will stop the engine first." : "")
+                """)
+            }
+        }
     }
 }
 

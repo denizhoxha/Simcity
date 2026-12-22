@@ -28,6 +28,9 @@ completions endpoint for the agents (a local model server works).
   with endorsements, the private channel, carryover memory, the model
   endpoint and key variable, conflict policy, repair attempts and the
   summarising threshold. Stop is graceful; a stopped session can be resumed.
+  Right-clicking a session and choosing **Delete** removes it for good, after
+  a confirmation that names what goes; a running session is stopped first, and
+  a session another Corridor process is using is refused.
 - **Stage.** A game-like view: each agent is an animated character at a
   table. The speaker steps forward and its words type into a dialogue box;
   a whisper sends a note across the table; endorsements fill the goal ring;
