@@ -160,6 +160,8 @@ final class Store: ObservableObject {
     @Published var appLog: String = ""
     @Published var lastError: String?
     @Published var inboxResults: [InboxResult] = []
+    /// True while a deletion is stopping a running engine first.
+    @Published var isDeleting = false
 
     private var cache: [String: Ev] = [:]
     private var timer: Timer?
@@ -575,6 +577,92 @@ final class Store: ObservableObject {
         let run = launch(arguments: args, selectNewSession: false)
         run?.sessionID = "__probe__"
         return run
+    }
+
+    // MARK: session deletion
+
+    /// Why a session cannot be deleted, or nil when it can. A session is
+    /// deletable when its folder sits directly in the data directory and
+    /// its stored configuration still matches it.
+    func deleteBlocker(_ s: SessionInfo) -> String? {
+        guard sessionFolderIsRemovable(path: s.path, dataDir: dataDir) else {
+            return "The session folder is not a plain folder inside the data directory, so it was not touched."
+        }
+        guard let cfg = jsonObject(atPath: s.path + "/session.json"),
+              (cfg["session_id"] as? String) == s.id else {
+            return "The session's stored configuration does not match it, so it was not touched."
+        }
+        return nil
+    }
+
+    /// Corridor processes outside this app whose command line points at the
+    /// session: a resume or a probe names the session id, and a run may
+    /// carry the session folder itself.
+    private func outsideRuns(using s: SessionInfo) -> [Int] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-axo", "pid=,command="]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        guard (try? p.run()) != nil else { return [] }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let text = String(data: data, encoding: .utf8) ?? ""
+        let known = Set(runs.map { Int($0.process.processIdentifier) })
+        return externalRunPIDs(in: text, needles: ["-session-id " + s.id, "-probe " + s.id, s.path], excluding: known)
+    }
+
+    /// Deletes a session at the user's explicit request. A run this app
+    /// started is stopped and waited for first; a session another process
+    /// is using is refused. The removal is permanent: the session folder
+    /// goes, with the app's own leftovers (the saved engine log and the
+    /// remembered cast). The shared carryover memory above the session
+    /// folder is left alone.
+    func deleteSession(_ s: SessionInfo) {
+        guard !isDeleting else { return }
+        if let reason = deleteBlocker(s) {
+            lastError = reason
+            return
+        }
+        isDeleting = true
+        Task { @MainActor in
+            defer { isDeleting = false }
+            // Stop a run this app started. The engine persists in-flight
+            // work on its way out, which can take a few seconds.
+            if let run = run(for: s.id), run.process.isRunning {
+                stop(run)
+                var waited = 0
+                while run.process.isRunning, waited < 80 {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    waited += 1
+                }
+                guard !run.process.isRunning else {
+                    lastError = "The engine did not stop in time, so the session was not deleted."
+                    return
+                }
+            }
+            if let pid = outsideRuns(using: s).first {
+                lastError = "A corridor process outside this app (pid \(pid)) is using this session. Stop it first, then delete the session again."
+                return
+            }
+            do {
+                try FileManager.default.removeItem(atPath: s.path)
+            } catch {
+                lastError = "The session folder could not be deleted: \(error.localizedDescription)"
+                return
+            }
+            // The app's own leftovers for this session, best effort.
+            for name in [s.id, (s.path as NSString).lastPathComponent] {
+                try? FileManager.default.removeItem(atPath: Store.logPath(for: name))
+            }
+            var casts = UserDefaults.standard.dictionary(forKey: "sessionCasts") as? [String: String] ?? [:]
+            if casts.removeValue(forKey: s.id) != nil {
+                UserDefaults.standard.set(casts, forKey: "sessionCasts")
+            }
+            runs.removeAll { $0.sessionID == s.id && !$0.process.isRunning }
+            if selectedID == s.id { select(nil) }
+            refreshSessions()
+        }
     }
 }
 
