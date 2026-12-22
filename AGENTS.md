@@ -39,6 +39,15 @@ Release only with `scripts/release.sh` (see RELEASING.md): the engine and
 the app ship together as a single release. If a release needs a step the
 script lacks, add it to the script first.
 
+## Environment
+
+In Unsloth Studio sessions the shell `HOME` may point at the repo directory
+instead of the real user home. That hides CLI credentials (e.g. `gh` reports
+"not logged in" although the keyring login exists). When a CLI reports missing
+auth, retry with `HOME=/Users/bluebirddoodle` before concluding there is no
+access, and prefer absolute paths over `~` in that situation. Details:
+`local-docs/notes-gh-home-quirk.md`.
+
 ## Constraints
 
 - The engine is Go standard library plus fsnotify (file change
