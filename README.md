@@ -25,7 +25,7 @@ What people use it for:
 ## Get started on a Mac
 
 1. **Download** `Corridor-<version>-macos.zip` from the
-   [latest app release](https://github.com/denizhoxha/Simcity/releases?q=app-v),
+   [latest release](https://github.com/denizhoxha/Simcity/releases/latest),
    unzip it and move `Corridor.app` to Applications. It is signed and
    notarized by Apple; macOS 14 or later on Apple silicon.
 2. **Point it at a model.** Corridor needs an OpenAI-compatible

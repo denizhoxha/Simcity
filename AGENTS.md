@@ -35,9 +35,9 @@ gofmt -l . && go vet ./... && go test ./... -race
 
 ## Releases
 
-Release only with `scripts/release-engine.sh` and `scripts/release-app.sh`
-(see RELEASING.md). If a release needs a step the scripts lack, add it to
-the scripts first.
+Release only with `scripts/release.sh` (see RELEASING.md): the engine and
+the app ship together as a single release. If a release needs a step the
+script lacks, add it to the script first.
 
 ## Constraints
 

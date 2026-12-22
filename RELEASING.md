@@ -1,27 +1,29 @@
 # Releasing
 
-Releases are made by two scripts, so a person or an agent gets the same
-result on any Mac set up as below. Never publish by hand.
+Releases are made by one script, so a person or an agent gets the same
+result on any Mac set up as below. Never publish by hand. The engine and
+the app always ship together, as a single release with a single version:
+one commit, one release.
 
 | What | Command | Tag | Marked latest |
 |---|---|---|---|
-| Engine | `scripts/release-engine.sh 0.4.1 notes.md` | `v0.4.1` | yes (the app installs the latest engine) |
-| macOS app | `scripts/release-app.sh 0.2.1 notes.md` | `app-v0.2.1` | no |
+| Engine and macOS app | `scripts/release.sh 0.5.0 notes.md` | `v0.5.0` | yes (the app installs the latest engine from the latest release) |
 
-Each script:
+Each release:
 
 1. refuses a version that is already released and a missing notes file;
 2. fetches and checks out one commit (`origin/main`, or `CORRIDOR_REF`) in a
    temporary folder, so local changes never leak into a release;
 3. builds from that checkout (the engine after `gofmt`, `go vet` and the
-   race tests pass);
-4. signs with the Developer ID identity and the hardened runtime, submits
-   to Apple's notary service and waits for its verdict (the app is also
-   stapled and checked with Gatekeeper);
-5. writes `SHA256SUMS.txt`, publishes the GitHub release, downloads the
-   assets again and checks them against the sums.
-
-Release in this order when both change: the engine first, then the app.
+   race tests pass): the engine for Apple silicon and Intel, and the app
+   stamped with the same version;
+4. signs everything with the Developer ID identity and the hardened
+   runtime, submits the engine archive and the app to Apple's notary
+   service and waits for each verdict (the app is also stapled and checked
+   with Gatekeeper);
+5. writes `SHA256SUMS.txt`, publishes the GitHub release with the engine
+   archive, both engine binaries, the app archive and the sums, downloads
+   the assets again and checks them against the sums.
 
 ## One-time setup on the releasing Mac
 
@@ -56,7 +58,7 @@ Release in this order when both change: the engine first, then the app.
 A rehearsal that needs no certificate:
 
 ```bash
-CORRIDOR_DRY_RUN=1 CORRIDOR_ALLOW_UNSIGNED=1 scripts/release-engine.sh 0.0.0 notes.md
+CORRIDOR_DRY_RUN=1 CORRIDOR_ALLOW_UNSIGNED=1 scripts/release.sh 0.0.0 notes.md
 ```
 
 ## Release notes

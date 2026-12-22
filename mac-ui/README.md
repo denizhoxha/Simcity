@@ -9,7 +9,7 @@ has to be done in a terminal.
 ## Install
 
 Download `Corridor-<version>-macos.zip` from the project's
-[app releases](https://github.com/denizhoxha/Simcity/releases?q=app-v), unzip
+[releases](https://github.com/denizhoxha/Simcity/releases), unzip
 it and move `Corridor.app` to Applications. It is signed with a Developer ID
 and notarized by Apple, so it opens with a double-click.
 
@@ -86,7 +86,7 @@ animations and [Pow](https://github.com/EmergeTools/Pow) provides
 transitions.
 
 Releases are built, signed, notarized and published with
-`scripts/release-app.sh`; see [RELEASING.md](../RELEASING.md).
+`scripts/release.sh`; see [RELEASING.md](../RELEASING.md).
 
 ## Credits
 
