@@ -1,0 +1,4 @@
+{"actor":"Andreas Babler","audio_duration_s":43.365850340136056,"dry_run":false,"kind":"message","order":0,"render_error":"null","render_latency_s":0.57540369033813477,"voice":"Eddy (English (US))"}
+{"actor":"Peter Hanke","audio_duration_s":58.888344671201814,"dry_run":false,"kind":"message","order":1,"render_error":"null","render_latency_s":0.72482490539550781,"voice":"Shelley (English (US))"}
+{"dropped":false,"dry_run":false,"order":0,"overlap":false,"playback_end":1797980594.1261504,"playback_start":1797980550.7603002}
+{"dropped":false,"dry_run":false,"order":1,"overlap":true,"playback_end":1797980609.6589918,"playback_start":1797980550.770647}
