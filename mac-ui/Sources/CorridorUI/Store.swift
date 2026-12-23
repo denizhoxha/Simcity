@@ -9,6 +9,8 @@ struct Ev: Identifiable {
     let type: String
     let actor: String
     let createdAt: Date
+    /// The event file on disk; a tie-breaker when ordering events.
+    let path: String
     let payload: [String: Any]
 
     var text: String { payload["text"] as? String ?? "" }
@@ -163,6 +165,20 @@ final class Store: ObservableObject {
     /// True while a deletion is stopping a running engine first.
     @Published var isDeleting = false
 
+    // The room's voice: derived from the same events the poll brings in.
+    let speech = SpeechController()
+    /// Agents whose audio is sounding right now, driven by playback.
+    @Published var speakingAgents: Set<String> = []
+    /// What the stage says about the voice: off, live, or how far behind.
+    @Published var voiceStatus: String?
+    @Published var speechEnabled = true
+    @Published var naturalVoicesInstalled = true
+
+    init() {
+        speech.onSpeakingChanged = { [weak self] set in self?.speakingAgents = set }
+        speech.onVoiceInventory = { [weak self] installed in self?.naturalVoicesInstalled = installed }
+    }
+
     private var cache: [String: Ev] = [:]
     private var timer: Timer?
 
@@ -291,6 +307,7 @@ final class Store: ObservableObject {
                 type: d["event_type"] as? String ?? "",
                 actor: d["actor"] as? String ?? "",
                 createdAt: parseDate(d["created_at"]),
+                path: p,
                 payload: d["payload"] as? [String: Any] ?? [:])
             cache[p] = ev
             out.append(ev)
@@ -302,6 +319,9 @@ final class Store: ObservableObject {
         guard let s = selected else {
             publicEvents = []; privateEvents = []; stateEvents = []; systemEvents = []
             stateEntries = []; agentRows = []; metrics = []; metricsRaw = [:]
+            speech.reset()
+            voiceStatus = nil
+            speechEnabled = speech.voicesEnabled
             return
         }
         let fm = FileManager.default
@@ -318,6 +338,13 @@ final class Store: ObservableObject {
             priv += loadEvents(dir: s.path + "/events/private/" + agent)
         }
         priv.sort { $0.createdAt < $1.createdAt }
+        // The voice hears every message and the recipient side of every
+        // whisper, before the seat-visibility filter below applies.
+        speech.ingest(session: VoiceSession(id: s.id, agents: s.agents, castDir: cast(for: s.id),
+                                            humanName: s.human?.name, playerView: s.playerView),
+                      events: (pub + priv).map { VoiceEvent(id: $0.id, type: $0.type, actor: $0.actor,
+                                                            stream: $0.stream, text: $0.text,
+                                                            createdAt: $0.createdAt, path: $0.path) })
         if s.playerView, let me = s.human?.name {
             // Player view: only the person's own private messages.
             priv = priv.filter { $0.actor == me || $0.stream == "private:" + me }
@@ -366,6 +393,26 @@ final class Store: ObservableObject {
             metrics = []
             metricsRaw = [:]
         }
+
+        // What the stage says about the voice.
+        speechEnabled = speech.voicesEnabled
+        if !speechEnabled {
+            voiceStatus = nil
+        } else if speech.engineFailed {
+            voiceStatus = "Voices unavailable"
+        } else if let behind = speech.behindSeconds, behind >= 2.5 {
+            voiceStatus = "Voices " + Store.behindText(behind) + " behind"
+        } else {
+            voiceStatus = "Voices live"
+        }
+    }
+
+    /// How far behind the audio is, as "45s", "3m 12s" or "1h 04m".
+    static func behindText(_ seconds: TimeInterval) -> String {
+        let s = Int(seconds.rounded())
+        if s < 60 { return "\(s)s" }
+        if s < 3600 { return "\(s / 60)m \(s % 60)s" }
+        return String(format: "%dh %02dm", s / 3600, (s % 3600) / 60)
     }
 
     /// Rooms currently waiting for the seated person.
@@ -545,6 +592,7 @@ final class Store: ObservableObject {
 
     func stopAll() {
         for r in runs where r.process.isRunning { r.process.interrupt() }
+        speech.shutdown()
     }
 
     /// Which personas folder each session was started with, so a resume
