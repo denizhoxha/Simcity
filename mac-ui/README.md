@@ -36,6 +36,17 @@ completions endpoint for the agents (a local model server works).
   a whisper sends a note across the table; endorsements fill the goal ring;
   reaching the goal puts a trophy on the table. Any session can be replayed
   at 1×, 2× or 4×.
+- **Voices.** The room speaks: while a session runs, agent messages are read
+  aloud with the Mac's built-in speech synthesis, so a spectated session
+  sounds like the room it is. Each agent is matched to a voice from a fixed
+  set of natural voices, assigned in order, so speakers are distinguishable
+  by ear; the person's own typed lines are never spoken. Messages the room
+  produced close together in time overlap as they happened, and the stage
+  shows which agents are speaking; when a chatty session makes the audio lag,
+  the stage says how far behind it is. Whispers play at a lower volume and
+  can be muted. Voices are on by default; the master switch, volume and
+  whisper mute are in Settings. A persona can be pinned to a specific voice
+  with a `voice.txt` holding the voice name in its cast folder.
 - **Rooms.** A session can be split into rooms in the New session form:
   name the rooms, pick their members, or split the agents evenly with one
   agent bridging each pair of neighbours. The stage then shows one table
@@ -80,7 +91,9 @@ folders can be pointed elsewhere in Settings (Cmd-,).
 ./make-app.sh && open CorridorUI.app
 ```
 
-Needs Xcode's Swift toolchain. Swift Package Manager fetches two libraries:
+Needs Xcode's Swift toolchain — the voices use APIs introduced with macOS
+27, so building needs an SDK from Xcode 27 or later, while the app itself
+runs on macOS 14 and later. Swift Package Manager fetches two libraries:
 [Lottie](https://github.com/airbnb/lottie-spm) plays the character
 animations and [Pow](https://github.com/EmergeTools/Pow) provides
 transitions.

@@ -247,7 +247,12 @@ struct StageView: View {
                                           size: layout.seat,
                                           among: session.participants,
                                           failed: store.agentRows.first { $0.name == a }?.state == "FAILED",
-                                          speaking: player.speaker == a && (!multi || player.speakerRoom == t.room),
+                                          // With voices on the ring follows
+                                          // playback; with them off it follows
+                                          // the caption feed a replay drives.
+                                          speaking: store.speechEnabled
+                                              ? store.speakingAgents.contains(a)
+                                              : (player.speaker == a && (!multi || player.speakerRoom == t.room)),
                                           said: player.said[a] ?? 0,
                                           endorsed: player.endorsed[a],
                                           emote: player.emotes[a],
@@ -277,6 +282,14 @@ struct StageView: View {
             .clipShape(RoundedRectangle(cornerRadius: 12))
 
             HStack(spacing: 12) {
+                if let v = store.voiceStatus {
+                    HStack(spacing: 5) {
+                        Image(systemName: "speaker.wave.2.fill")
+                        Text(v)
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                    .help("Agent voices: who is sounding, and how far behind the session the audio is")
+                }
                 Button {
                     if player.replaying { player.stopReplay() } else { player.startReplay(goalKey: session.goalKey) }
                 } label: {

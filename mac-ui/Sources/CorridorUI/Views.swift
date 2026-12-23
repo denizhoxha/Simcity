@@ -733,6 +733,9 @@ struct SettingsView: View {
     @AppStorage("llmModel") var llmModel: String = "Duckets/Qwen4-35B-A3B-Splash-8bit"
     @AppStorage("llmKeyEnv") var llmKeyEnv: String = ""
     @AppStorage("charactersOn") var charactersOn = true
+    @AppStorage("voicesOn") var voicesOn = true
+    @AppStorage("voicesVolume") var voicesVolume = 1.0
+    @AppStorage("whispersMuted") var whispersMuted = false
 
     var body: some View {
         Form {
@@ -767,6 +770,23 @@ struct SettingsView: View {
                 Toggle("Animated characters (each fetched once from Google's free Noto set, then cached)", isOn: $charactersOn)
                 HStack(spacing: 10) {
                     ForEach(["Ada", "Bo", "Cy", "Dee", "Eli", "Fay"], id: \.self) { n in AvatarView(name: n, size: 44) }
+                }
+            }
+            Section("Voices") {
+                Toggle("Speak agent messages aloud", isOn: $voicesOn)
+                HStack(spacing: 10) {
+                    Image(systemName: "speaker.fill").font(.caption).foregroundStyle(.secondary)
+                    Slider(value: $voicesVolume, in: 0...1)
+                    Text("\(Int((voicesVolume * 100).rounded()))%")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .frame(width: 42, alignment: .trailing)
+                }
+                Toggle("Mute whispers", isOn: $whispersMuted)
+                Text("Each agent is read aloud with a voice from the Mac's built-in set; messages the room produced close together in time overlap as they happened.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !store.naturalVoicesInstalled {
+                    Text("No natural voices are installed on this Mac. Add them under System Settings › Accessibility › Spoken Content, then restart the app.")
+                        .font(.caption).foregroundStyle(.orange)
                 }
             }
         }
