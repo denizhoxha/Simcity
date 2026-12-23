@@ -91,7 +91,9 @@ folders can be pointed elsewhere in Settings (Cmd-,).
 ./make-app.sh && open CorridorUI.app
 ```
 
-Needs Xcode's Swift toolchain. Swift Package Manager fetches two libraries:
+Needs Xcode's Swift toolchain — the voices use APIs introduced with macOS
+27, so building needs an SDK from Xcode 27 or later, while the app itself
+runs on macOS 14 and later. Swift Package Manager fetches two libraries:
 [Lottie](https://github.com/airbnb/lottie-spm) plays the character
 animations and [Pow](https://github.com/EmergeTools/Pow) provides
 transitions.

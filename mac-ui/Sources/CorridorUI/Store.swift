@@ -407,12 +407,12 @@ final class Store: ObservableObject {
         }
     }
 
-    /// How far behind the audio is, as "45s", "3m 12s" or "1h 04m".
+    /// How far behind the audio is, as "45s", "3m 12s" or "1h 4m".
     static func behindText(_ seconds: TimeInterval) -> String {
         let s = Int(seconds.rounded())
         if s < 60 { return "\(s)s" }
         if s < 3600 { return "\(s / 60)m \(s % 60)s" }
-        return String(format: "%dh %02dm", s / 3600, (s % 3600) / 60)
+        return String(format: "%dh %dm", s / 3600, (s % 3600) / 60)
     }
 
     /// Rooms currently waiting for the seated person.

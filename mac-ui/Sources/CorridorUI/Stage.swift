@@ -247,6 +247,9 @@ struct StageView: View {
                                           size: layout.seat,
                                           among: session.participants,
                                           failed: store.agentRows.first { $0.name == a }?.state == "FAILED",
+                                          // With voices on the ring follows
+                                          // playback; with them off it follows
+                                          // the caption feed a replay drives.
                                           speaking: store.speechEnabled
                                               ? store.speakingAgents.contains(a)
                                               : (player.speaker == a && (!multi || player.speakerRoom == t.room)),

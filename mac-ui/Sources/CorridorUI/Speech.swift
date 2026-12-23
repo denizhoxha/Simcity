@@ -120,6 +120,9 @@ final class SpeechController {
     static let collisionWindow = 1.5
     // Voices that can sound at once; the oldest is dropped on overflow.
     static let poolSize = 3
+    // Messages that may wait for a render slot before the waiters that have
+    // waited longest are dropped: a synthesizer that falls behind skips.
+    static let maxRenderBacklog = 8
     // A voice that is talked over drops to this share of its volume.
     static let duckLevel: Float = 0.6
     // Whispers play at this share of normal volume.
@@ -136,12 +139,14 @@ final class SpeechController {
     private(set) var naturalVoicesInstalled = true
     var voicesEnabled: Bool { voicesOn }
 
-    /// How far behind live the audio is: the arrival of the oldest message
-    /// not finished with yet. nil when nothing is waiting or playing.
+    /// How far behind live the audio is: the arrival of the first message
+    /// whose audio has not started yet — the head of the waiting pipeline.
+    /// nil when nothing waits, everything having been spoken or sounding
+    /// now; a chatty burst therefore reads as behind, steady playback does
+    /// not.
     var behindSeconds: TimeInterval? {
-        let arrivals = renderPending.map(\.0.createdAt) + seqQueue.map(\.event.createdAt) + active.map(\.event.createdAt)
-        guard let oldest = arrivals.min() else { return nil }
-        return max(0, Date().timeIntervalSince(oldest))
+        guard let waiting = renderPending.first?.0.createdAt ?? seqQueue.first?.event.createdAt else { return nil }
+        return max(0, Date().timeIntervalSince(waiting))
     }
 
     // Settings as last applied.
@@ -160,6 +165,8 @@ final class SpeechController {
 
     // Voice registry.
     private var installedVoices: Set<String>?
+    /// The background inventory read has been started (once).
+    private var inventoryRequested = false
     private var availableVoices: [VoiceSpec] = []
     private var fallbackSpec = VoiceSpec(name: SpeechController.fallbackVoice, rate: nil)
     private var voiceSpecs: [String: VoiceSpec] = [:]
@@ -211,17 +218,9 @@ final class SpeechController {
         NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.applySettings() }
         }
-        // The voice inventory takes a moment to read; load it in the
-        // background so the first session never waits for it.
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let set = SpeechController.loadInstalledVoices()
-            Task { @MainActor in
-                guard let self else { return }
-                self.installedVoices = set
-                self.buildVoicePool()
-                self.onVoiceInventory?(self.naturalVoicesInstalled)
-            }
-        }
+        // The voice inventory takes a moment to read; start the background
+        // read so the first session never waits for it.
+        ensureInventory()
     }
 
     // MARK: settings
@@ -321,11 +320,24 @@ final class SpeechController {
 
     // MARK: voice registry
 
+    /// Starts the background read of the installed voices, once. Reading the
+    /// inventory runs a subprocess and blocks, so it never happens here on
+    /// the main actor: a registry built before the inventory lands uses the
+    /// fallback voice and is rebuilt when the inventory arrives.
     private func ensureInventory() {
-        if installedVoices == nil {
-            installedVoices = Self.loadInstalledVoices()
-            buildVoicePool()
-            onVoiceInventory?(naturalVoicesInstalled)
+        guard !inventoryRequested else { return }
+        inventoryRequested = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let set = SpeechController.loadInstalledVoices()
+            Task { @MainActor in
+                guard let self else { return }
+                self.installedVoices = set
+                self.buildVoicePool()
+                self.onVoiceInventory?(self.naturalVoicesInstalled)
+                if self.currentSessionID != nil {
+                    self.buildRegistry(for: self.currentSession)
+                }
+            }
         }
     }
 
@@ -383,9 +395,15 @@ final class SpeechController {
         return spec
     }
 
+    /// The voice a persona's cast folder pins, if any. The persona name comes
+    /// from the session's own files, so a name carrying a path separator or a
+    /// parent reference is rejected outright: the read stays inside the cast.
     nonisolated private static func castPin(castDir: String, persona: String) -> VoiceSpec? {
-        let path = castDir + "/" + persona + "/voice.txt"
-        guard let name = (try? String(contentsOfFile: path, encoding: .utf8))?
+        guard !persona.isEmpty, !persona.contains("/"), persona != ".", persona != ".." else { return nil }
+        let url = URL(fileURLWithPath: castDir, isDirectory: true)
+            .appendingPathComponent(persona)
+            .appendingPathComponent("voice.txt")
+        guard let name = (try? String(contentsOf: url, encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
         return VoiceSpec(name: name, rate: nil)
     }
@@ -411,23 +429,49 @@ final class SpeechController {
         guard let out = String(data: data, encoding: .utf8) else { return [] }
         var names = Set<String>()
         for line in out.split(separator: "\n") {
-            // Format: "<name> <locale>    # <sample>". The name is everything
-            // before the locale, which is the last word before " #".
+            // Format: "<name> <locale>    # <sample>", with the name padded
+            // to a column. The locale column is not guaranteed, so the last
+            // word before " #" is dropped only when it reads as a locale
+            // code ("en_US"): names containing spaces survive either shape.
             guard let hash = line.range(of: " #") else { continue }
             let before = line[line.startIndex..<hash.lowerBound].trimmingCharacters(in: .whitespaces)
-            if let sp = before.lastIndex(of: " ") {
-                names.insert(String(before[before.startIndex..<sp]).trimmingCharacters(in: .whitespaces))
-            } else {
-                names.insert(before)
-            }
+            names.insert(Self.voiceName(before))
         }
         return names
+    }
+
+    /// Splits a listing line's head into name and locale column: the
+    /// trailing token is part of the name unless it reads as a locale code.
+    nonisolated private static func voiceName(_ text: String) -> String {
+        let tokens = text.split(separator: " ", omittingEmptySubsequences: true)
+        if let last = tokens.last, isLocaleCode(last) {
+            return tokens.dropLast().joined(separator: " ")
+        }
+        return text
+    }
+
+    /// Locale codes read like "en" or "en_US": two letters, optionally
+    /// joined to a two-to-four-letter region.
+    nonisolated private static func isLocaleCode(_ token: Substring) -> Bool {
+        let parts = token.split(separator: "_", omittingEmptySubsequences: false)
+        guard parts.count >= 1, parts.count <= 2 else { return false }
+        guard parts[0].count == 2, parts[0].allSatisfy({ $0.isASCII && $0.isLetter }) else { return false }
+        if parts.count == 2 {
+            guard parts[1].count >= 2, parts[1].count <= 4,
+                  parts[1].allSatisfy({ $0.isASCII && $0.isLetter }) else { return false }
+        }
+        return true
     }
 
     // MARK: rendering
 
     private func enqueueRender(_ event: VoiceEvent) {
         renderPending.append((event, voiceFor(event.actor)))
+        // A synthesizer that cannot keep up should skip messages rather than
+        // fall minutes behind; the waiters that have waited longest go first.
+        while renderPending.count > Self.maxRenderBacklog {
+            renderPending.removeFirst()
+        }
         pumpRender()
     }
 
@@ -488,16 +532,28 @@ final class SpeechController {
         return (rendered.buffer, rendered.duration, wav)
     }
 
-    /// Runs a command-line tool to completion; true when it exited 0.
-    nonisolated private static func runTool(_ path: String, _ args: [String]) -> Bool {
+    /// Runs a command-line tool to completion within a bounded wait; true
+    /// when it exited 0. A tool that never returns must not stall the render
+    /// queue forever, so it is terminated once the wait runs out.
+    nonisolated private static func runTool(_ path: String, _ args: [String], timeout: TimeInterval = 30) -> Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
+        let deadline = Date().addingTimeInterval(timeout)
+        while p.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if p.isRunning {
+            p.terminate() // say and afconvert both honour SIGTERM
+            let grace = Date().addingTimeInterval(2)
+            while p.isRunning && Date() < grace {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+        return !p.isRunning && p.terminationStatus == 0
     }
 
     /// Reads the converted WAV — float32, 48 kHz, mono, the one shape an
@@ -649,8 +705,8 @@ final class SpeechController {
         for v in active where v.end <= now && !v.node.isPlaying { finish(v) }
     }
 
-    /// Drops the voice that started longest ago; its audio is faded out so
-    /// the cut is not a click.
+    /// Drops the voice that started longest ago. The cut is abrupt; with the
+    /// pool full, a skipped voice is better than a stalled room.
     private func dropOldest() {
         guard let oldest = active.min(by: { $0.start < $1.start }) else { return }
         oldest.node.volume = 0
